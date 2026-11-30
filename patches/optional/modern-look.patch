@@ -1,5 +1,5 @@
 diff --git a/src/app.rs b/src/app.rs
-index 5513483..88e264c 100644
+index e32333b..6fa1685 100644
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -1610,6 +1610,8 @@ impl App {
@@ -11,7 +11,7 @@ index 5513483..88e264c 100644
          let locale = crate::i18n::resolve(settings.interface_language);
          // With a password set, ZapFast starts locked.
          let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
-@@ -7407,6 +7409,8 @@ impl App {
+@@ -7502,19 +7504,21 @@ impl App {
                  Palette::light()
              }
          });
@@ -20,6 +20,45 @@ index 5513483..88e264c 100644
          if crate::theme::apply_text_rendering_change(ctx) {
              self.applied_dark = None;
          }
+         // A change of colours after the window's first is revealed from the
+         // middle outwards, as Omarchy does; the old palette stays until the
+         // window's picture of it arrives.
+-        // A vibrant window's picture misses the desktop behind it, so changes
+-        // to or from one switch at once.
++        // A see-through window's picture misses the desktop behind it, so
++        // changes to or from one switch at once.
+         if self.applied_dark.is_some()
+             && self.palette != palette
+             && self.reveal_theme_changes
+-            && !self.palette.vibrant()
+-            && !palette.vibrant()
++            && !crate::modern::see_through(&self.palette)
++            && !crate::modern::see_through(&palette)
+         {
+             self.theme_transition.begin(ctx);
+             if self.theme_transition.holding(ctx) {
+@@ -11653,7 +11657,7 @@ impl App {
+     #[cfg(target_os = "macos")]
+     pub fn match_window_transparency(&mut self, ctx: &egui::Context, transparent: bool) {
+         let wanted = crate::backdrop::transparent_window(
+-            self.palette.vibrant(),
++            crate::modern::see_through(&self.palette),
+             self.palette.window.a() < 255,
+         );
+         if wanted != transparent && !self.reopen && !self.window_hidden {
+diff --git a/src/backdrop.rs b/src/backdrop.rs
+index 5da42ec..0cd5583 100644
+--- a/src/backdrop.rs
++++ b/src/backdrop.rs
+@@ -54,7 +54,7 @@ pub fn clear_color(window: egui::Color32) -> egui::Color32 {
+ /// Gives the window its material while `palette` wants one, takes it away
+ /// otherwise, and records which for [`active`]. Cheap to call every frame.
+ pub fn apply(frame: &eframe::Frame, palette: &crate::theme::Palette, transparent: bool) {
+-    let wanted = palette.vibrant() && transparent;
++    let wanted = crate::modern::see_through(palette) && transparent;
+     ACTIVE.store(platform::apply(frame, palette, wanted), Ordering::Relaxed);
+ }
+ 
 diff --git a/src/demo.rs b/src/demo.rs
 index a2e560f..856e7c0 100644
 --- a/src/demo.rs
@@ -39,10 +78,10 @@ index a2e560f..856e7c0 100644
                  app.settings.theme = ThemeChoice::Messages;
              }
 diff --git a/src/lib.rs b/src/lib.rs
-index d5bbe7f..f55d895 100644
+index 18d9f08..dbb455b 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -42,6 +42,7 @@ pub mod media_cleanup;
+@@ -43,6 +43,7 @@ pub mod media_cleanup;
  pub mod media_pause;
  pub mod mentions;
  pub mod model;
@@ -50,21 +89,35 @@ index d5bbe7f..f55d895 100644
  pub mod motion;
  pub mod nav;
  pub mod new_group;
+diff --git a/src/main.rs b/src/main.rs
+index 0fdc6ee..1939484 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -446,7 +446,7 @@ fn run() -> eframe::Result<()> {
+             // later.
+             let transparent = lease.peek(|app: &app::App| {
+                 zapfast::backdrop::transparent_window(
+-                    app.palette.vibrant(),
++                    zapfast::modern::see_through(&app.palette),
+                     app.palette.window.a() < 255,
+                 )
+             });
 diff --git a/src/modern.rs b/src/modern.rs
 new file mode 100644
-index 0000000..7390bd5
+index 0000000..5483e37
 --- /dev/null
 +++ b/src/modern.rs
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,272 @@
 +//! ZapFastX's Modern look, a toggle in Settings → Appearance.
 +//!
 +//! It turns on the glass ZapFast already draws for its Messages theme (a
 +//! frosted header with its name and buttons on pills, a glass composer and
-+//! day chips, and on Windows 11 the desktop's Mica behind the window) for
-+//! every theme. It also swaps ZapFast's own light and dark palettes for
-+//! neutral greys, draws message bubbles flat and rounder with a hairline
-+//! edge, and floats the conversation in a rounded card. Custom themes and
-+//! Messages keep their colours. Off, ZapFast looks exactly as upstream.
++//! day chips) for every theme, over an opaque window: only Messages lets
++//! the desktop show through it ([`see_through`]). It also swaps ZapFast's
++//! own light and dark palettes for neutral greys, draws message bubbles flat
++//! and rounder with a hairline edge, and floats the conversation in a
++//! rounded card. Custom themes and Messages keep their colours. Off,
++//! ZapFast looks exactly as upstream.
 +//!
 +//! Everything lives here, so the upstream files only call in at a handful
 +//! of points.
@@ -87,6 +140,15 @@ index 0000000..7390bd5
 +/// Follows the setting. Called with the theme, each frame and at start.
 +pub fn set(on: bool) {
 +    ON.store(on, Ordering::Relaxed);
++}
++
++/// Whether the window shows the desktop behind it: for the Messages theme
++/// alone, as upstream has it, not for the Modern look's glass. A
++/// see-through window on Windows shows the desktop's own caption buttons
++/// through its glass, beside the ones ZapFast draws, and misses the desktop
++/// in the picture a theme change is revealed from.
++pub fn see_through(palette: &Palette) -> bool {
++    palette.bubbles == BubbleStyle::Messages
 +}
 +
 +/// The palette the interface draws with: ZapFast's own light and dark
@@ -294,6 +356,15 @@ index 0000000..7390bd5
 +    // it under tests running beside them.
 +
 +    #[test]
++    fn only_messages_shows_the_desktop_through_the_window() {
++        assert!(see_through(&Palette::messages()));
++        assert!(see_through(&Palette::messages_light()));
++        for palette in [Palette::dark(), Palette::light(), dark(), light()] {
++            assert!(!see_through(&palette), "{palette:?}");
++        }
++    }
++
++    #[test]
 +    fn off_leaves_every_palette_and_bubble_alone() {
 +        assert_eq!(restyle_for(false, Palette::dark()), Palette::dark());
 +        assert_eq!(restyle_for(false, Palette::light()), Palette::light());
@@ -310,7 +381,7 @@ index 0000000..7390bd5
 +    }
 +}
 diff --git a/src/settings.rs b/src/settings.rs
-index 0241f33..f9f8b0c 100644
+index b8d6931..149242b 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
 @@ -462,6 +462,8 @@ pub struct Settings {
@@ -322,7 +393,7 @@ index 0241f33..f9f8b0c 100644
      /// Whether a `"system"` theme is really Messages. The file says
      /// `"system"` for Messages, which releases before it read as Follow
      /// system instead of rejecting the whole file; this marks the rest.
-@@ -617,6 +619,7 @@ impl Default for Settings {
+@@ -620,6 +622,7 @@ impl Default for Settings {
          Self {
              version: SETTINGS_VERSION,
              theme: ThemeChoice::System,
@@ -367,7 +438,7 @@ index 9f4b177..625d653 100644
          pane::show_overlay(app, ui.ctx(), region);
      }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 6c2a6df..daeff44 100644
+index 64847c9..cd01f8f 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
 @@ -351,6 +351,14 @@ fn sections(app: &App) -> Vec<Section> {
