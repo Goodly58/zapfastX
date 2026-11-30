@@ -49,3 +49,4 @@ done
 
 # A library fix can't be a patch: it moves when upstream's pin does.
 bash "$(dirname "$0")/repin-whatsapp-rust.sh"
+bash "$(dirname "$0")/repin-egui.sh"

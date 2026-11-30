@@ -1,0 +1,192 @@
+diff --git a/src/demo.rs b/src/demo.rs
+index 9c3cdff..5f6c0a9 100644
+--- a/src/demo.rs
++++ b/src/demo.rs
+@@ -260,6 +260,10 @@ pub const RTL_SELF_CHAT: [&str; 4] = [
+     "הכלב הגדול קפץ מעל החתול והמשיך לרוץ לאורך כל הרחוב עד שהגיע אל הגינה השקטה שליד הבית, ושם נשכב לנוח בצל העץ\nקבענו ב-18:30 ליד ה-Central Park, אל תשכח להביא את ה-laptop ואת המטען כי הפגישה תהיה ארוכה",
+ ];
+ 
++/// Arabic with descenders, a final yeh, and marks above and below its
++/// letters, typed into the fields on the `arabic-fields` page.
++const ARABIC_DRAFT: &str = "ضِيقٌ جُيُوبُ غُيُومٍ";
++
+ /// Numbers inside right-to-left text on the `rtl` page: Arabic-Indic and
+ /// European digits, a time, and a phone number, each reading left to right.
+ const RTL_NUMBERS: &str = "لدي ٤٥ رسالة، الساعة ١٢:٣٠\nعندي 45 رسالة\nاتصل على +00 (00) 00000-0000";
+@@ -2480,6 +2484,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+                 app.typing.clear();
+                 app.scroll_to_bottom = true;
+             }
++            // Arabic, whose marks and descenders reach beyond a Latin line,
++            // in the chat search and the composer (#328).
++            "arabic-fields" => {
++                app.search = ARABIC_DRAFT.into();
++                app.composer = ARABIC_DRAFT.into();
++            }
+             "arabic-reply" => {
+                 let chat = SAMPLES[0].id;
+                 let now = crate::util::now();
+@@ -9801,6 +9811,7 @@ mod tests {
+             "chat-search",
+             "chat-search-day",
+             "chat-search-rtl",
++            "arabic-fields",
+             "unread",
+             "private",
+             "favorites",
+@@ -22846,6 +22857,60 @@ mod tests {
+         }
+     }
+ 
++    /// Arabic in the search field and the composer is painted inside the
++    /// rectangle its editor clips to. The fallback face is enlarged to read
++    /// as large as Latin text, so its letters and marks reach beyond a line
++    /// box of the interface face; an editor that tall cut them off (#328).
++    #[test]
++    fn arabic_in_fields_is_not_clipped() {
++        const DRAFT: &str = super::ARABIC_DRAFT;
++        for scale in [1.0_f32, 1.25, 1.5, 2.0] {
++            let mut app = app();
++            app.search = DRAFT.into();
++            app.composer = DRAFT.into();
++            let ctx = egui::Context::default();
++            app.attach(&ctx);
++            let mut shapes = Vec::new();
++            for _ in 0..4 {
++                let mut input = egui::RawInput {
++                    screen_rect: Some(egui::Rect::from_min_size(
++                        egui::Pos2::ZERO,
++                        egui::vec2(1180.0, 780.0),
++                    )),
++                    ..Default::default()
++                };
++                input
++                    .viewports
++                    .entry(egui::ViewportId::ROOT)
++                    .or_default()
++                    .native_pixels_per_point = Some(scale);
++                let mut output = ctx.run_ui(input, |ui| {
++                    let ctx = ui.ctx().clone();
++                    app.background_frame(&ctx);
++                    app.frame_ui(ui);
++                });
++                output.textures_delta.clear();
++                shapes = output.shapes;
++            }
++            let mut fields = 0;
++            for clipped in &shapes {
++                for (top, bottom, rect) in painted_ink(std::slice::from_ref(clipped), DRAFT) {
++                    fields += 1;
++                    let clip = clipped.clip_rect;
++                    assert!(
++                        clip.top() <= top && bottom <= clip.bottom(),
++                        "at {scale}x the text at {rect:?} draws from {top} to {bottom}, \
++                         clipped to {clip:?}"
++                    );
++                }
++            }
++            assert_eq!(
++                fields, 2,
++                "the search field and the composer show the draft"
++            );
++        }
++    }
++
+     /// A call entry draws as WhatsApp's: the glyph's disc centred on the
+     /// title and detail together, the detail under the title at its start,
+     /// and the time on the detail's line at the bubble's end, on both sides
+@@ -23199,10 +23264,12 @@ mod tests {
+                     data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id())
+                 })
+                 .expect("the composer is drawn");
++            // Where the text was painted: the editor's box adds its margin.
+             let text = ctx
+-                .read_response(egui::Id::unique("composer-text"))
+-                .unwrap()
+-                .rect;
++                .data(|data| {
++                    data.get_temp::<egui::Rect>(crate::ui::conversation::composer_text_id())
++                })
++                .expect("the composer publishes its text's place");
+             (
+                 pill,
+                 text,
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 8a0cc20..90febc6 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -1793,7 +1793,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                         .size()
+                         .y
+                 })
+-                .or_else(|| ui.ctx().read_response(id).map(|previous| previous.rect.height()))
++                // The text's own height last frame: the editor's box adds its margin.
++                .or_else(|| {
++                    ui.ctx()
++                        .data(|data| data.get_temp::<Rect>(composer_text_id()))
++                        .map(|painted| painted.height())
++                })
+                 .unwrap_or(line_height)
+                 .clamp(min_text_height, min_text_height * 6.0);
+             let row_height = (text_height + 2.0 * field_margin).max(line);
+@@ -1873,14 +1878,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                         ui.set_width((field_width - 16.0).max(0.0));
+                         ui.vertical(|ui| {
+                         ui.spacing_mut().item_spacing.y = 0.0;
+-                        ui.add_space(top);
++                        // The scroll area clips the text. One as tall as the
++                        // lines cut off the Arabic fallback, which is enlarged
++                        // to read as large as Latin text and draws beyond its
++                        // line, so it reaches into the padding around the text
++                        // and the editor's margin keeps the lines in place.
++                        let margin = Margin {
++                            left: 0,
++                            right: 0,
++                            top: whole_points(top),
++                            bottom: whole_points(bottom),
++                        };
++                        let overhang = f32::from(margin.top) + f32::from(margin.bottom);
++                        ui.add_space(top - f32::from(margin.top));
+                         // Grow from one to six lines, then scroll. The height
+                         // is this frame's draft, measured above, rather than
+                         // the scroll area's memory of the last frame.
+                         egui::ScrollArea::vertical()
+                             .id_salt("composer-scroll")
+-                            .max_height(text_height)
+-                            .min_scrolled_height(text_height)
++                            .max_height(text_height + overhang)
++                            .min_scrolled_height(text_height + overhang)
+                             .auto_shrink([false, false])
+                             .show(ui, |ui| {
+                                 // egui 0.37 gives a text field at least a widget's height
+@@ -1911,8 +1928,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                                     .filter(|range| !range.is_empty());
+                                 let mut output = egui::TextEdit::multiline(&mut app.composer)
+                                     .id(id)
+-                                    .frame(Frame::NONE)
+-                                    .margin(Margin::ZERO)
++                                    .frame(Frame::NONE.inner_margin(margin))
+                                     .hint_text(
+                                         egui::RichText::new(if app.pending.is_empty() {
+                                             crate::i18n::gettext(app.locale, "Type a message")
+@@ -2114,7 +2130,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                                     response.request_focus();
+                                 }
+                             });
+-                        ui.add_space(bottom);
++                        ui.add_space(bottom - f32::from(margin.bottom));
+                         });
+                     });
+                 if view_once
+@@ -2338,6 +2354,11 @@ fn layout_draft(
+     )
+ }
+ 
++/// `points` rounded down to whole points, for an editor's [`Margin`].
++fn whole_points(points: f32) -> i8 {
++    points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
++}
++
+ /// How far below the top of a composer text row the middle of its ink sits,
+ /// at this scale: halfway from a capital's top to a descender's bottom.
+ fn ink_middle(ui: &egui::Ui, line_height: f32) -> f32 {
