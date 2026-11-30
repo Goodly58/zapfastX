@@ -1,0 +1,266 @@
+diff --git a/src/app.rs b/src/app.rs
+index c840be5..cb70b02 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -6694,12 +6694,30 @@ impl App {
+     /// Keeps following outgoing messages only when the reader was already at
+     /// the newest edge. Sending from older history must not lose their place.
+     fn follow_outgoing(&mut self) {
++        self.reads_on_reply();
+         self.follow_sent_chat();
+         if self.at_bottom {
+             self.scroll_to_bottom = true;
+         }
+     }
+ 
++    /// Patched build: with read receipts off and Settings asking for it, a
++    /// reply in the open chat sends the read receipts for what came in there
++    /// since our last message, as reading with receipts on would have. The
++    /// backend keeps WhatsApp's own rule: in a one-to-one chat they go only
++    /// while the account's read receipts are on.
++    fn reads_on_reply(&mut self) {
++        if !self.settings.receipts_on_reply || self.account().settings.send_read_receipts {
++            return;
++        }
++        if let Some(chat) = self.open_chat.clone() {
++            self.backend.send(Command::ReadOnReply {
++                chat,
++                before: crate::util::now(),
++            });
++        }
++    }
++
+     /// Asks the chat list to follow a sent message's chat to the top. The list
+     /// goes only if it was near the top already: a reader working down through
+     /// older chats keeps their place.
+@@ -7950,6 +7968,7 @@ impl App {
+                         Ok(draft) => {
+                             self.poll_creating = true;
+                             self.backend.send(Command::CreatePoll { chat, draft });
++                            self.reads_on_reply();
+                             self.follow_sent_chat();
+                         }
+                         Err(error) => self.toast_error(error),
+@@ -9142,6 +9161,7 @@ impl App {
+                         "Sending the sticker pack…",
+                     ));
+                     self.backend.send(Command::SendStickerPack { chat, dir });
++                    self.reads_on_reply();
+                     self.follow_sent_chat();
+                 }
+             }
+@@ -11619,6 +11639,7 @@ impl App {
+                     samples,
+                     quoting,
+                 });
++                self.reads_on_reply();
+                 self.follow_sent_chat();
+             }
+             Err(error) => self.recording_failed(&error),
+@@ -21920,6 +21941,27 @@ mod tests {
+         );
+     }
+ 
++    /// Patched build: with read receipts off and Settings asking for it, a
++    /// reply asks for the read receipts of what it answers; otherwise not.
++    #[test]
++    fn a_reply_reads_what_it_answers_only_when_asked() {
++        let replies = |receipts: bool, on_reply: bool| {
++            let (mut app, mut commands, _events) = composer_preview_app();
++            app.account_mut().settings.send_read_receipts = receipts;
++            app.settings.receipts_on_reply = on_reply;
++            app.composer = "on my way".into();
++            send_composer(&mut app);
++            std::iter::from_fn(|| commands.try_recv().ok())
++                .filter(|command| {
++                    matches!(command, Command::ReadOnReply { chat, .. } if chat == PREVIEW_CHAT)
++                })
++                .count()
++        };
++        assert_eq!(replies(false, true), 1);
++        assert_eq!(replies(false, false), 0);
++        assert_eq!(replies(true, true), 0, "reading already sent them");
++    }
++
+     fn sent_preview(
+         commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+     ) -> Option<Option<crate::model::ComposedPreview>> {
+diff --git a/src/archive.rs b/src/archive.rs
+index d84c163..6a21bb5 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -30,6 +30,7 @@ mod receipts;
+ mod reconcile;
+ #[cfg(test)]
+ mod reconcile_tests;
++mod reply_reads;
+ mod sending;
+ mod stars;
+ mod stickers;
+diff --git a/src/archive/reply_reads.rs b/src/archive/reply_reads.rs
+new file mode 100644
+index 0000000..0b4244a
+--- /dev/null
++++ b/src/archive/reply_reads.rs
+@@ -0,0 +1,82 @@
++//! Patched build: what a reply shows we have read (see `App::reads_on_reply`).
++
++use rusqlite::params;
++
++use super::{Archive, Result};
++
++/// How many messages one reply marks read at most.
++const LIMIT: i64 = 50;
++
++impl Archive {
++    /// The incoming messages of `chat` since our last message sent before
++    /// `before`, newest first, none older than `since`: what a reply sent at
++    /// `before` shows we have read. Local call and timer entries count on
++    /// neither side.
++    pub fn read_before_reply(
++        &self,
++        chat: &str,
++        before: i64,
++        since: i64,
++    ) -> Result<Vec<(String, String)>> {
++        let mut statement = self.connection.prepare(
++            "SELECT id, sender FROM messages WHERE chat = ?1 AND from_me = 0
++             AND id NOT LIKE 'zapfast-%' AND timestamp <= ?2 AND timestamp >= ?3
++             AND timestamp >= COALESCE((SELECT MAX(timestamp) FROM messages
++                 WHERE chat = ?1 AND from_me = 1 AND id NOT LIKE 'zapfast-%'
++                 AND timestamp < ?2), -1)
++             ORDER BY timestamp DESC, rowid DESC LIMIT ?4",
++        )?;
++        let rows = statement.query_map(params![chat, before, since, LIMIT], |row| {
++            Ok((row.get(0)?, row.get(1)?))
++        })?;
++        rows.collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::tests::message;
++    use super::*;
++
++    #[test]
++    fn a_reply_reads_what_came_since_our_last_message() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "120363000000000501@g.us";
++        archive.ensure_chat(chat, "Group").unwrap();
++        for (id, at, mine) in [
++            ("old", 100, false),
++            ("mine", 150, true),
++            ("first", 200, false),
++            ("second", 210, false),
++            ("reply", 300, true),
++        ] {
++            archive
++                .insert_message(&message(chat, id, at, mine), None)
++                .unwrap();
++        }
++        let ids = |since| -> Vec<String> {
++            archive
++                .read_before_reply(chat, 300, since)
++                .unwrap()
++                .into_iter()
++                .map(|(id, _)| id)
++                .collect()
++        };
++        // The reply itself, filed at the same second, is not the last
++        // message before it.
++        assert_eq!(ids(0), ["second", "first"]);
++        assert_eq!(ids(205), ["second"], "nothing older than `since`");
++    }
++
++    #[test]
++    fn a_first_reply_reads_the_recent_messages() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "15550000502@s.whatsapp.net";
++        archive.ensure_chat(chat, "Ada").unwrap();
++        archive
++            .insert_message(&message(chat, "hello", 100, false), None)
++            .unwrap();
++        let read = archive.read_before_reply(chat, 200, 0).unwrap();
++        assert_eq!(read, [("hello".to_owned(), chat.to_owned())]);
++    }
++}
+diff --git a/src/backend.rs b/src/backend.rs
+index bdd088c..2e1682d 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -248,6 +248,13 @@ pub enum Command {
+     AddReminder(crate::reminders::Reminder),
+     /// Patched build: drops a reminder.
+     CancelReminder(u64),
++    /// Patched build: a reply was sent in `chat` at `before`, with read
++    /// receipts off and Settings asking for them on a reply: send the read
++    /// receipts for what came in since our last message there.
++    ReadOnReply {
++        chat: ChatId,
++        before: i64,
++    },
+     SendLocation {
+         chat: ChatId,
+         latitude: f64,
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 5aac7df..f805806 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -7542,6 +7542,15 @@ impl Worker {
+                     )));
+                 }
+             }
++            Command::ReadOnReply { chat, before } => {
++                // A week back at most: older messages are long read.
++                let since = before - 7 * 24 * 60 * 60;
++                let ids = self
++                    .archive
++                    .read_before_reply(&chat, before, since)
++                    .unwrap_or_default();
++                self.send_read_receipts(chat, ids);
++            }
+             Command::CancelReminder(id) => {
+                 if let Err(error) = crate::reminders::cancel(&self.archive, id) {
+                     // Still saved, so it is listed again.
+diff --git a/src/settings.rs b/src/settings.rs
+index f9f8b0c..149242b 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -516,6 +516,9 @@ pub struct Settings {
+     pub sync_group_reads: bool,
+     /// ZapFastX: cover messages deleted for everyone until hovered.
+     pub cover_deleted: bool,
++    /// ZapFastX: with read receipts off, a reply sends the read receipts for
++    /// what it answers (see `App::reads_on_reply`).
++    pub receipts_on_reply: bool,
+     /// Colour selected in the wallpaper picker.
+     pub wallpaper_color: WallpaperColor,
+     /// Colour selected for the dark wallpaper picker.
+@@ -638,6 +641,7 @@ impl Default for Settings {
+             show_wallpaper: true,
+             sync_group_reads: false,
+             cover_deleted: false,
++            receipts_on_reply: false,
+             wallpaper_color: WallpaperColor::Theme,
+             dark_wallpaper_color: WallpaperColor::Theme,
+             wallpaper_image: None,
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 7c6f8c7..cd01f8f 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -607,6 +607,14 @@ fn sections(app: &App) -> Vec<Section> {
+         ),
+         |settings| &mut settings.sync_group_reads,
+     );
++    privacy.toggle(
++        translated(locale, "Send read receipts when I reply"),
++        translated(
++            locale,
++            "With read receipts off, replying in a chat lets people there see you read what came before your reply. One-to-one chats only while your account's read receipts are on.",
++        ),
++        |settings| &mut settings.receipts_on_reply,
++    );
+     privacy.account_toggle(
+         translated(locale, "Show when you are typing"),
+         "",

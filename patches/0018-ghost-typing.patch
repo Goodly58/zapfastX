@@ -1,0 +1,81 @@
+diff --git a/src/app.rs b/src/app.rs
+index 88e264c..0cad3b0 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -6617,8 +6617,10 @@ impl App {
+     /// Updates typing state after composer changes.
+     pub fn note_keystroke(&mut self) {
+         self.last_keystroke = Some(Instant::now());
++        // Patched build: ghost mode keeps the typing indicator to itself too.
+         if !self.composing
+             && self.account().settings.send_typing
++            && !self.settings.ghost_mode
+             && let Some(chat) = self.open_chat.clone()
+         {
+             self.composing = true;
+@@ -20250,6 +20252,26 @@ mod tests {
+         assert!(reported().is_empty());
+     }
+ 
++    /// Patched build: ghost mode never says we are typing.
++    #[test]
++    fn ghost_mode_sends_no_typing_indicator() {
++        let mut app = app();
++        let (backend, mut commands) = Backend::recording();
++        app.backend = backend;
++        app.open_chat = Some("15550000001@s.whatsapp.net".into());
++        let mut composing = || {
++            std::iter::from_fn(|| commands.try_recv().ok())
++                .filter(|command| matches!(command, Command::Composing { .. }))
++                .count()
++        };
++        app.settings.ghost_mode = true;
++        app.note_keystroke();
++        assert_eq!(composing(), 0);
++        app.settings.ghost_mode = false;
++        app.note_keystroke();
++        assert_eq!(composing(), 1);
++    }
++
+     #[test]
+     fn presence_goes_offline_while_the_display_is_off() {
+         let mut app = app();
+diff --git a/src/scheduled.rs b/src/scheduled.rs
+index 14daccb..bb6ce8e 100644
+--- a/src/scheduled.rs
++++ b/src/scheduled.rs
+@@ -835,11 +835,16 @@ mod tests {
+         mark_sent(state.path(), 3);
+         let queued = message("swept@s.whatsapp.net", 1, 0);
+         let later = SystemTime::now() + KEEP_SENT + Duration::from_secs(60);
+-        sweep(state.path(), &[queued.clone()], SystemTime::now(), true);
++        sweep(
++            state.path(),
++            std::slice::from_ref(&queued),
++            SystemTime::now(),
++            true,
++        );
+         assert!(files_dir(state.path(), 2).exists(), "not a week old yet");
+         // While ZapFast runs, a message just taken off the queue is not
+         // marked yet, so only marked ones go.
+-        sweep(state.path(), &[queued.clone()], later, false);
++        sweep(state.path(), std::slice::from_ref(&queued), later, false);
+         assert!(files_dir(state.path(), 2).exists());
+         assert!(!files_dir(state.path(), 3).exists());
+         sweep(state.path(), &[queued], later, true);
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index daeff44..7c6f8c7 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -615,7 +615,10 @@ fn sections(app: &App) -> Vec<Section> {
+     // Patched build.
+     privacy.toggle(
+         translated(locale, "Ghost mode"),
+-        translated(locale, "Never show as online while you use ZapFast."),
++        translated(
++            locale,
++            "Never show as online or typing while you use ZapFast.",
++        ),
+         |settings| &mut settings.ghost_mode,
+     );
+     app_lock_rows(app, &mut privacy);

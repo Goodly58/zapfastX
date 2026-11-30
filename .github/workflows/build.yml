@@ -1,10 +1,11 @@
 name: Build patched ZapFast
 
 # Every six hours: when crmne/zapfast has a release this repository has not
-# built yet, build its Windows x64 and ARM64 and macOS packages with patches/ applied, sign the
-# update manifest with this repository's key and publish them under the same
-# tag. ZapFast's own updater, patched to look here, offers it as a normal
-# update. The build steps follow upstream's release.yml.
+# built yet, build its Windows x64 and ARM64, macOS and Linux x64 and ARM64
+# packages with patches/ applied, sign the update manifest with this
+# repository's key and publish them under the same tag. ZapFast's own updater,
+# patched to look here, offers it as a normal update. The build steps follow
+# upstream's release.yml and packaging.yml.
 
 on:
   schedule:
@@ -263,10 +264,146 @@ jobs:
           path: zapfast/dist/*.dmg
           if-no-files-found: error
 
+  # Linux as upstream builds it: in Debian 12, so the binary runs wherever
+  # its glibc (2.36) or newer is, on a native runner for each architecture.
+  linux:
+    name: build (${{ matrix.target }})
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: ${{ matrix.os }}
+    container: debian:12
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: always
+      ZAPFAST_GIPHY_KEY: ${{ secrets.ZAPFAST_GIPHY_KEY }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: zapfast
+    steps:
+      # Before checkout and rustup: the bare image has no curl, git or
+      # certificates. Steps run as root.
+      - name: Build dependencies
+        working-directory: .
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git build-essential pkg-config \
+            libxkbcommon-dev libwayland-dev libgl1-mesa-dev libasound2-dev \
+            libpipewire-0.3-dev clang libclang-dev cmake perl
+          # The checkouts belong to the runner's user, not root.
+          git config --global --add safe.directory '*'
+      - uses: actions/checkout@v7
+        with:
+          path: fork
+      - uses: actions/checkout@v7
+        with:
+          repository: crmne/zapfast
+          ref: ${{ needs.check.outputs.tag }}
+          path: zapfast
+      - name: Apply the patches
+        run: |
+          bash ../fork/scripts/apply-patches.sh ../fork/patches
+          cp ../fork/update-public-key.hex assets/update-public-key.hex
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "$TAG" = "v$version"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - run: rustup target add "$TARGET"
+      - name: Build
+        run: |
+          build() { cargo build --locked --release --target "$TARGET"; }
+          # As on Windows, without an optional patch that breaks the build.
+          build || { bash ../fork/scripts/drop-optional.sh && build; }
+      - name: Package
+        run: |
+          name="zapfast-${TAG}-${TARGET}"
+          mkdir -p "dist/$name"
+          cp "target/${TARGET}/release/zapfast" "dist/$name/"
+          cp README.md LICENSE THIRD-PARTY-NOTICES.md packaging/zapfast-portable.txt "dist/$name/"
+          # Desktop integration for the packages and hand installs.
+          cp --parents packaging/applications/zapfast.desktop packaging/icons/zapfast.svg \
+            contrib/omarchy/zapfast.json.tpl contrib/omarchy/zapfast-theme "dist/$name/"
+          cd dist
+          tar czf "$name.tar.gz" "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.target }}
+          path: zapfast/dist/*.tar.gz
+          if-no-files-found: error
+
+  # The .deb, .rpm and AppImage for both architectures, made from those
+  # archives by native-packages with upstream's own packaging config, as
+  # upstream's packaging.yml does.
+  linux-packages:
+    name: build (linux packages)
+    needs: [check, linux]
+    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+    defaults:
+      run:
+        working-directory: zapfast
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: crmne/zapfast
+          ref: ${{ needs.check.outputs.tag }}
+          path: zapfast
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: '*-unknown-linux-gnu'
+          path: zapfast/dist
+          merge-multiple: true
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - name: Packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libarchive-tools binutils xz-utils squashfs-tools zsync
+          # The versions upstream's own release uses.
+          np=$(sed -n 's/.*gem install native-packages --version \([0-9.]*\).*/\1/p' \
+            .github/workflows/release.yml | head -n 1)
+          gem install native-packages --version "${np:-0.11.0}" --no-document
+          nfpm=$(sed -n 's/^  nfpm: *\([0-9.]*\).*/\1/p' native-packages.yaml | head -n 1)
+          go install "github.com/goreleaser/nfpm/v2/cmd/nfpm@v${nfpm:-2.47.0}"
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Packages
+        run: |
+          # Anything that looks for newer releases looks here, not upstream.
+          sed -i "s#^  repository: crmne/zapfast\$#  repository: $GITHUB_REPOSITORY#" native-packages.yaml
+          native-packages build --version "${TAG#v}" --target linux-amd64 --target linux-arm64 \
+            --defer-recipes --output "$RUNNER_TEMP/linux-packages"
+          mkdir -p out
+          find "$RUNNER_TEMP/linux-packages/packages" -type f \
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} out/ \;
+          ls -l out
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-packages
+          path: zapfast/out/*
+          if-no-files-found: error
+
   publish:
     name: GitHub release
-    needs: [check, build, macos]
-    # The Mac build is newer and unsigned: a failure there must not hold back
+    needs: [check, build, macos, linux, linux-packages]
+    # The Mac and Linux builds are newer: a failure there must not hold back
     # the Windows release.
     if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
