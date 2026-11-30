@@ -1,0 +1,211 @@
+diff --git a/src/archive.rs b/src/archive.rs
+index 6a21bb5..556a895 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -11,6 +11,7 @@ use crate::model::{
+     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
+ };
+ 
++mod album_quotes;
+ mod broadcast_lists;
+ pub use broadcast_lists::Adopted;
+ mod calls;
+diff --git a/src/archive/album_quotes.rs b/src/archive/album_quotes.rs
+new file mode 100644
+index 0000000..9b47ccf
+--- /dev/null
++++ b/src/archive/album_quotes.rs
+@@ -0,0 +1,178 @@
++//! Patched build: a reply to a whole album names the album's own message,
++//! which WhatsApp sends ahead of the album's pictures and the archive never
++//! keeps. The quote is pointed at the album's first picture instead, so it
++//! reads and opens like a reply to one of them.
++
++use rusqlite::params;
++
++use super::{Archive, Result};
++use crate::model::{Content, Quoted};
++
++/// How many messages up to a reply are searched for the album's pictures.
++const REACH: i64 = 2000;
++/// The most pictures and clips one album holds.
++const MOST: i64 = 100;
++/// Seconds a reply may be stamped before the album it answers, as phones'
++/// clocks differ.
++const SKEW: i64 = 120;
++
++impl Archive {
++    /// The pictures and clips of album `album` in `chat`, oldest first, among
++    /// the `REACH` newest messages up to `before`.
++    pub fn album_members(&self, chat: &str, album: &str, before: i64) -> Result<Vec<String>> {
++        let mut statement = self.connection.prepare(
++            "SELECT id FROM (
++                 SELECT id, content, timestamp, rowid AS place FROM messages
++                 WHERE chat = ?1 AND timestamp <= ?2
++                 ORDER BY timestamp DESC, rowid DESC LIMIT ?3)
++             WHERE CASE WHEN json_valid(content)
++                 THEN json_extract(content, '$.media.album') END = ?4
++             ORDER BY timestamp, place LIMIT ?5",
++        )?;
++        let rows =
++            statement.query_map(params![chat, before, REACH, album, MOST], |row| row.get(0))?;
++        rows.collect()
++    }
++
++    /// Points a quote of a whole album, in a message of `chat` sent at `at`,
++    /// at the album's first picture, with the caption one of them carries.
++    /// Any other quote is left as it is: one with something to show, one of
++    /// another chat, and one naming a message the archive has.
++    pub fn quote_album(&self, chat: &str, at: i64, quoted: &mut Quoted) {
++        if quoted.chat.is_some() || !quoted.summary.is_empty() {
++            return;
++        }
++        if !matches!(self.message(chat, &quoted.id), Ok(None)) {
++            return;
++        }
++        let Ok(members) = self.album_members(chat, &quoted.id, at.saturating_add(SKEW)) else {
++            return;
++        };
++        let pictures: Vec<_> = members
++            .iter()
++            .filter_map(|id| self.message(chat, id).ok().flatten())
++            .collect();
++        let Some(first) = pictures.first() else {
++            return;
++        };
++        let shown = pictures
++            .iter()
++            .find(|picture| {
++                matches!(
++                    &picture.content,
++                    Content::Image { caption: Some(caption), .. }
++                        | Content::Video { caption: Some(caption), .. }
++                        if !caption.trim().is_empty()
++                )
++            })
++            .unwrap_or(first);
++        quoted.id = first.id.clone();
++        quoted.summary = shown.content.summary();
++        quoted.labelled = Some(shown.content.labelled());
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::tests::message;
++    use super::*;
++    use crate::model::{Media, MediaState, Message};
++
++    const CHAT: &str = "120363000000000601@g.us";
++
++    fn picture(id: &str, at: i64, album: Option<&str>, caption: Option<&str>) -> Message {
++        let mut picture = message(CHAT, id, at, false);
++        picture.content = Content::Image {
++            motion: None,
++            caption: caption.map(str::to_owned),
++            media: Media {
++                mime: "image/jpeg".into(),
++                size: 1,
++                width: None,
++                height: None,
++                album: album.map(str::to_owned),
++                path: None,
++                state: MediaState::Idle,
++            },
++        };
++        picture
++    }
++
++    fn quote(id: &str) -> Quoted {
++        Quoted {
++            chat: None,
++            id: id.into(),
++            sender: CHAT.into(),
++            sender_name: None,
++            summary: String::new(),
++            labelled: None,
++            mentions: Vec::new(),
++        }
++    }
++
++    fn archive() -> Archive {
++        let archive = Archive::in_memory().unwrap();
++        archive.ensure_chat(CHAT, "Group").unwrap();
++        for picture in [
++            picture("before", 90, None, None),
++            picture("first", 100, Some("album"), None),
++            picture("second", 100, Some("album"), Some("Selling these")),
++            picture("other", 105, Some("another album"), None),
++        ] {
++            archive.insert_message(&picture, None).unwrap();
++        }
++        archive
++            .insert_message(&message(CHAT, "text", 110, false), None)
++            .unwrap();
++        archive
++    }
++
++    #[test]
++    fn an_albums_pictures_are_found_oldest_first() {
++        let archive = archive();
++        assert_eq!(
++            archive.album_members(CHAT, "album", 200).unwrap(),
++            ["first", "second"]
++        );
++        assert!(
++            archive.album_members(CHAT, "album", 99).unwrap().is_empty(),
++            "pictures after `before` are not searched"
++        );
++        assert!(archive.album_members(CHAT, "gone", 200).unwrap().is_empty());
++    }
++
++    #[test]
++    fn a_quote_of_a_whole_album_opens_its_first_picture() {
++        let archive = archive();
++        let mut quoted = quote("album");
++        archive.quote_album(CHAT, 300, &mut quoted);
++        assert_eq!(quoted.id, "first");
++        assert_eq!(quoted.summary, "Photo: Selling these");
++        assert_eq!(quoted.labelled, Some(true));
++        // A reply stamped a little before the album still finds it.
++        let mut early = quote("album");
++        archive.quote_album(CHAT, 50, &mut early);
++        assert_eq!(early.id, "first");
++    }
++
++    #[test]
++    fn other_quotes_are_left_alone() {
++        let archive = archive();
++        let mut stored = quote("text");
++        archive.quote_album(CHAT, 300, &mut stored);
++        assert_eq!(stored, quote("text"), "the quoted message is stored");
++        let mut shown = quote("album");
++        shown.summary = "Photo".into();
++        let before = shown.clone();
++        archive.quote_album(CHAT, 300, &mut shown);
++        assert_eq!(shown, before, "the quote has something to show");
++        let mut elsewhere = quote("album");
++        elsewhere.chat = Some("15550000602@s.whatsapp.net".into());
++        let before = elsewhere.clone();
++        archive.quote_album(CHAT, 300, &mut elsewhere);
++        assert_eq!(elsewhere, before, "a quote of another chat");
++        let mut missing = quote("gone");
++        archive.quote_album(CHAT, 300, &mut missing);
++        assert_eq!(missing, quote("gone"), "nothing in the archive names it");
++    }
++}
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 07b486d..d854d12 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -10542,6 +10542,10 @@ impl Worker {
+     fn polish(&self, message: &mut Message) {
+         self.polish_poll(message);
+         if let Some(quoted) = message.quoted.as_mut() {
++            // Patched build: a reply to a whole album shows and opens the
++            // album's first picture (`Archive::quote_album`).
++            self.archive
++                .quote_album(&message.chat, message.timestamp, quoted);
+             if let Some(chat) = quoted.chat.as_mut() {
+                 *chat = self.canonical_str(chat);
+             }
