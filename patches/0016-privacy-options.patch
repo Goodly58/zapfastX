@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 859bc4f..5513483 100644
+index 1bb8379..58a44aa 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -6220,6 +6220,7 @@ impl App {
+@@ -6231,6 +6231,7 @@
              known.unread_mention = None;
          }
          // Clear local unread state regardless of receipt settings.
@@ -10,7 +10,7 @@ index 859bc4f..5513483 100644
          self.backend.send(Command::MarkRead {
              chat: chat.to_owned(),
              receipts: self.account().settings.send_read_receipts,
-@@ -11566,6 +11567,9 @@ impl App {
+@@ -11623,6 +11624,9 @@
              ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
          }
          self.settle_pending_reply();
@@ -21,21 +21,22 @@ index 859bc4f..5513483 100644
              .lock()
              .unwrap_or_else(|p| p.into_inner())
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index f1f2e3c..29a8684 100644
+index 5e79ab6..463bbd2 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -5353,8 +5353,9 @@ impl Worker {
-                     // replace what the phone did since.
-                     self.edits.remove(&(chat.clone(), target.clone()));
+@@ -5452,9 +5452,10 @@
+                 Some(Type::REVOKE) => {
+                     let old = self.archive.message(&chat, &target).ok().flatten();
                      // Patched build: keep what others delete for everyone.
 -                    if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
 +                    if let Some(kept) = old.as_ref().filter(|old| crate::kept_revokes::keeps(old)) {
+                         self.edits.remove(&(chat.clone(), target.clone()));
                          crate::kept_revokes::remember(&self.archive, &chat, &target);
 +                        crate::kept_revokes::remember_revoker(&self.archive, &chat, kept, &sender);
                          self.emit_message(&chat, &target);
-                     } else if let Ok(true) =
-                         self.archive
-@@ -10348,6 +10349,16 @@ impl Worker {
+                         return;
+                     }
+@@ -10496,6 +10497,16 @@
          if row.unread == 0 && !row.marked_unread {
              return;
          }
@@ -52,7 +53,7 @@ index f1f2e3c..29a8684 100644
          let _ = self.archive.queue_read_sync(&chat);
          self.pump_read_sync();
          self.send_read_receipts(chat, ids);
-@@ -24235,6 +24246,29 @@ mod receipt_tests {
+@@ -24724,6 +24735,29 @@
          );
      }
  
@@ -110,7 +111,7 @@ diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
 index c37a9ae..8b40980 100644
 --- a/src/kept_revokes.rs
 +++ b/src/kept_revokes.rs
-@@ -5,13 +5,22 @@
+@@ -5,7 +5,8 @@
  //! the mark survives restarts. The set is process-wide: the backend fills it
  //! and the conversation reads it while drawing footers.
  
@@ -120,6 +121,7 @@ index c37a9ae..8b40980 100644
  use std::sync::{Mutex, OnceLock, PoisonError};
  
  use crate::archive::Archive;
+@@ -12,6 +13,14 @@
  use crate::model::{Content, Message};
  
  const META_KEY: &str = "fork_kept_revokes";
@@ -134,7 +136,7 @@ index c37a9ae..8b40980 100644
  
  fn kept() -> &'static Mutex<HashSet<String>> {
      static KEPT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-@@ -36,6 +45,84 @@ pub fn load(archive: &Archive) {
+@@ -36,6 +45,84 @@
      };
      let mut kept = kept().lock().unwrap_or_else(PoisonError::into_inner);
      kept.extend(stored.lines().map(str::to_owned));
@@ -219,7 +221,7 @@ index c37a9ae..8b40980 100644
  }
  
  /// Marks a message its sender deleted for everyone and saves the mark.
-@@ -59,10 +146,22 @@ pub fn remember(archive: &Archive, chat: &str, id: &str) {
+@@ -59,6 +146,15 @@
      }
  }
  
@@ -235,6 +237,7 @@ index c37a9ae..8b40980 100644
  /// Whether an incoming attachment is fetched as soon as it arrives, so a
  /// later delete for everyone cannot take it: photos and voice notes within
  /// the automatic download limit that are not on disk yet.
+@@ -65,4 +161,7 @@
  pub fn fetch_on_arrival(content: &Content) -> bool {
 +    if !FETCH.load(Ordering::Relaxed) {
 +        return false;
@@ -243,10 +246,10 @@ index c37a9ae..8b40980 100644
          Content::Image { media, .. }
          | Content::Audio {
 diff --git a/src/lib.rs b/src/lib.rs
-index 5678b6c..d5bbe7f 100644
+index e875ebe..d134b4f 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -28,6 +28,7 @@ pub mod diagnostics;
+@@ -29,6 +29,7 @@
  pub mod emoji;
  pub mod geo;
  pub mod group_admin;
@@ -258,7 +261,7 @@ diff --git a/src/settings.rs b/src/settings.rs
 index b9f86b6..0241f33 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -509,6 +509,11 @@ pub struct Settings {
+@@ -509,6 +509,11 @@
      pub auto_download: bool,
      /// Show the default doodle wallpaper behind conversations.
      pub show_wallpaper: bool,
@@ -270,7 +273,7 @@ index b9f86b6..0241f33 100644
      /// Colour selected in the wallpaper picker.
      pub wallpaper_color: WallpaperColor,
      /// Colour selected for the dark wallpaper picker.
-@@ -628,6 +633,8 @@ impl Default for Settings {
+@@ -628,6 +633,8 @@
              send_typing: true,
              auto_download: true,
              show_wallpaper: true,
@@ -280,10 +283,10 @@ index b9f86b6..0241f33 100644
              dark_wallpaper_color: WallpaperColor::Theme,
              wallpaper_image: None,
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index f33a199..1d75482 100644
+index c6960cd..46f2856 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -5236,6 +5236,15 @@ fn bubble(
+@@ -5476,6 +5476,15 @@
          if view.screen_privacy.hides(what, response.hovered()) {
              widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 10.0);
          }
@@ -300,10 +303,10 @@ index f33a199..1d75482 100644
      response
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index bbf8968..6c2a6df 100644
+index d5f26ff..0ffada9 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -426,6 +426,14 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -426,6 +426,14 @@
      }
  
      let mut chats = Section::new(translated(locale, "Chats"));
@@ -318,7 +321,7 @@ index bbf8968..6c2a6df 100644
      chats.toggle(
          translated(locale, "Enter sends"),
          keyed(translated(locale, "When off, Ctrl+Enter sends.")),
-@@ -583,6 +591,14 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -583,6 +591,14 @@
          receipts_note,
          |settings| &mut settings.send_read_receipts,
      );

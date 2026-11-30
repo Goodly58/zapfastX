@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 7b26faa..40bdfa8 100644
+index 076139b..d0cf9bd 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -5747,6 +5747,10 @@ impl App {
+@@ -5826,6 +5826,10 @@
                  self.locale,
                  "Not sent: view-once mode is available for one photo at a time.",
              ),
@@ -13,7 +13,7 @@ index 7b26faa..40bdfa8 100644
          };
          self.toast_error(message.into_owned());
      }
-@@ -6655,6 +6659,63 @@ impl App {
+@@ -6732,6 +6736,63 @@
          self.follow_outgoing();
      }
  
@@ -78,10 +78,10 @@ index 7b26faa..40bdfa8 100644
      pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
          self.composer_mentions.clone()
 diff --git a/src/backend.rs b/src/backend.rs
-index 1abbb76..e9578e2 100644
+index 4640424..e7432d2 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -205,6 +205,17 @@ pub enum Command {
+@@ -225,6 +225,17 @@
      FetchLinkPreview {
          url: String,
      },
@@ -99,7 +99,7 @@ index 1abbb76..e9578e2 100644
      SendLocation {
          chat: ChatId,
          latitude: f64,
-@@ -1710,6 +1721,8 @@ pub enum Refusal {
+@@ -1754,6 +1765,8 @@
      QuoteUnavailable,
      /// View-once sends must be one photo, not a document or batch.
      UnsupportedViewOnce,
@@ -109,18 +109,17 @@ index 1abbb76..e9578e2 100644
  
  /// The content of a refused send.
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index fbf8c16..7ea95ce 100644
+index 5f4e3a6..a581c81 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1086,6 +1086,7 @@ pub async fn run(
+@@ -1119,5 +1119,6 @@
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
 +    crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
      worker.backfill();
      worker.backfill_lottie_stickers();
-     worker.backfill_media_albums();
-@@ -1214,6 +1215,12 @@ pub async fn run(
+@@ -1223,6 +1224,12 @@
              }
              _ = tick.tick() => {
                  worker.watch_link();
@@ -133,7 +132,7 @@ index fbf8c16..7ea95ce 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -4722,6 +4729,8 @@ impl Worker {
+@@ -4879,6 +4886,8 @@
          }
          let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
          let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
@@ -142,7 +141,7 @@ index fbf8c16..7ea95ce 100644
          self.emit(Event::Chats(Vec::new()));
          self.emit_labels();
          self.emit(Event::Drafts(Vec::new()));
-@@ -7280,6 +7289,15 @@ impl Worker {
+@@ -7536,6 +7545,15 @@
                  preview,
              } => self.send_text(chat, text, quoting, mentions, preview),
              Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
@@ -158,7 +157,7 @@ index fbf8c16..7ea95ce 100644
              Command::SendLocation {
                  chat,
                  latitude,
-@@ -11375,6 +11393,195 @@ impl Worker {
+@@ -11756,6 +11774,195 @@
          (self.send_turns.insert(chat.clone(), next), turn)
      }
  
@@ -355,10 +354,10 @@ index fbf8c16..7ea95ce 100644
      fn send_files(
          &mut self,
 diff --git a/src/lib.rs b/src/lib.rs
-index fb94370..0d65ad6 100644
+index 8a8ff7c..101614c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -48,6 +48,7 @@ pub mod privacy;
+@@ -52,6 +52,7 @@
  pub mod proxy;
  pub mod qr;
  pub mod safety;
@@ -371,7 +370,7 @@ new file mode 100644
 index 0000000..14daccb
 --- /dev/null
 +++ b/src/scheduled.rs
-@@ -0,0 +1,879 @@
+@@ -0,0 +1,869 @@
 +//! Patched build: messages written now and sent later.
 +//!
 +//! Each account's backend keeps its queue in the archive's meta table, so it
@@ -881,17 +880,17 @@ index 0000000..14daccb
 +        return presets;
 +    };
 +    let zone = jiff::tz::TimeZone::system();
-+    let local = timestamp.to_zoned(zone.clone());
-+    if let Ok(tonight) = local.date().at(21, 0, 0, 0).to_zoned(zone.clone()) {
-+        let at = tonight.timestamp().as_second();
++    let local = zone.to_datetime(timestamp);
++    if let Ok(tonight) = zone.to_timestamp(local.date().at(21, 0, 0, 0)) {
++        let at = tonight.as_second();
 +        if at > now + 5 * 60 {
 +            presets.push((format!("Tonight at {}", crate::util::clock(at)), at));
 +        }
 +    }
 +    if let Ok(tomorrow) = local.date().tomorrow()
-+        && let Ok(morning) = tomorrow.at(9, 0, 0, 0).to_zoned(zone)
++        && let Ok(morning) = zone.to_timestamp(tomorrow.at(9, 0, 0, 0))
 +    {
-+        let at = morning.timestamp().as_second();
++        let at = morning.as_second();
 +        presets.push((format!("Tomorrow at {}", crate::util::clock(at)), at));
 +    }
 +    presets
@@ -911,9 +910,8 @@ index 0000000..14daccb
 +
 +/// The date `day` days after the one `now` falls on.
 +fn date_after(now: i64, day: i64) -> Option<jiff::civil::Date> {
-+    let mut date = jiff::Timestamp::from_second(now)
-+        .ok()?
-+        .to_zoned(jiff::tz::TimeZone::system())
++    let mut date = jiff::tz::TimeZone::system()
++        .to_datetime(jiff::Timestamp::from_second(now).ok()?)
 +        .date();
 +    for _ in 0..day {
 +        date = date.tomorrow().ok()?;
@@ -929,11 +927,10 @@ index 0000000..14daccb
 +    }
 +    let (hour, minute) = clock_of(text)?;
 +    let date = date_after(now, day.min(LAST_DAY))?;
-+    let at = date
-+        .at(hour, minute, 0, 0)
-+        .to_zoned(jiff::tz::TimeZone::system())
++    let at = jiff::tz::TimeZone::system()
++        .to_timestamp(date.at(hour, minute, 0, 0))
 +        .ok()?;
-+    Some(at.timestamp().as_second())
++    Some(at.as_second())
 +}
 +
 +/// "Today", "Tomorrow", or "Thu 13 Nov" for the day `day` days from today.
@@ -952,19 +949,16 @@ index 0000000..14daccb
 +pub fn next_at(now: i64, text: &str) -> Option<i64> {
 +    let (hour, minute) = clock_of(text)?;
 +    let zone = jiff::tz::TimeZone::system();
-+    let local = jiff::Timestamp::from_second(now).ok()?.to_zoned(zone.clone());
-+    let today = local
-+        .date()
-+        .at(hour, minute, 0, 0)
-+        .to_zoned(zone.clone())
++    let local = zone.to_datetime(jiff::Timestamp::from_second(now).ok()?);
++    let today = zone
++        .to_timestamp(local.date().at(hour, minute, 0, 0))
 +        .ok()?
-+        .timestamp()
 +        .as_second();
 +    if today > now {
 +        return Some(today);
 +    }
 +    let tomorrow = local.date().tomorrow().ok()?.at(hour, minute, 0, 0);
-+    Some(tomorrow.to_zoned(zone).ok()?.timestamp().as_second())
++    Some(zone.to_timestamp(tomorrow).ok()?.as_second())
 +}
 +
 +/// "21:00", "Tomorrow at 09:00", or "Mon 03 Nov at 09:00".
@@ -973,7 +967,7 @@ index 0000000..14daccb
 +    let Ok(timestamp) = jiff::Timestamp::from_second(at) else {
 +        return time;
 +    };
-+    let date = timestamp.to_zoned(jiff::tz::TimeZone::system()).date();
++    let date = jiff::tz::TimeZone::system().to_datetime(timestamp).date();
 +    let today = crate::util::today();
 +    if date == today {
 +        time
@@ -1224,16 +1218,11 @@ index 0000000..14daccb
 +    #[test]
 +    fn a_chosen_day_sends_at_that_time_on_that_day() {
 +        let zone = jiff::tz::TimeZone::system();
-+        let noon = jiff::civil::date(2026, 11, 10)
-+            .at(12, 0, 0, 0)
-+            .to_zoned(zone.clone())
-+            .unwrap();
-+        let now = noon.timestamp().as_second();
++        let noon = jiff::civil::date(2026, 11, 10).at(12, 0, 0, 0);
++        let now = zone.to_timestamp(noon).unwrap().as_second();
 +        let at = |date: jiff::civil::Date, hour, minute| {
-+            date.at(hour, minute, 0, 0)
-+                .to_zoned(zone.clone())
++            zone.to_timestamp(date.at(hour, minute, 0, 0))
 +                .unwrap()
-+                .timestamp()
 +                .as_second()
 +        };
 +        let today = noon.date();
@@ -1252,10 +1241,10 @@ index 0000000..14daccb
 +    }
 +}
 diff --git a/src/ui/attachment_preview.rs b/src/ui/attachment_preview.rs
-index 34b3059..0ebc086 100644
+index 18c20e0..1ebc94d 100644
 --- a/src/ui/attachment_preview.rs
 +++ b/src/ui/attachment_preview.rs
-@@ -161,7 +161,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
+@@ -161,7 +161,7 @@
                              });
                      },
                  );
@@ -1264,7 +1253,7 @@ index 34b3059..0ebc086 100644
                      ui,
                      Icon::Send,
                      44.0,
-@@ -170,8 +170,21 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
+@@ -170,8 +170,21 @@
                      palette.on_accent,
                      "Send",
                  )
@@ -1289,10 +1278,10 @@ index 34b3059..0ebc086 100644
          });
      if let Some(index) = remove {
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index c436952..465bc4d 100644
+index 48c0e0f..62295c8 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1615,6 +1615,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1663,6 +1663,7 @@
              {
                  unsent_voice_strip(app, ui, samples);
              }
@@ -1300,7 +1289,7 @@ index c436952..465bc4d 100644
              if app.editing.is_some() {
                  edit_strip(app, ui);
              } else if let Some(reply_id) = app.reply_to.clone() {
-@@ -2100,12 +2101,22 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2157,12 +2158,22 @@
                      } else {
                          Icon::Send
                      };
@@ -1327,7 +1316,7 @@ index c436952..465bc4d 100644
                  });
                  }
              },
-@@ -2480,6 +2491,129 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+@@ -2540,6 +2551,129 @@
      }
  }
  

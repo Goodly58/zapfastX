@@ -1,49 +1,41 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 68e6530..a018575 100644
+index 58d7eaf..d6340e8 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1084,6 +1084,7 @@ pub async fn run(
+@@ -1117,5 +1117,6 @@
          forward_queue: None,
      };
      worker.load_state();
 +    crate::kept_revokes::load(&worker.archive);
      worker.backfill();
      worker.backfill_lottie_stickers();
-     worker.backfill_media_albums();
-@@ -5193,7 +5194,11 @@ impl Worker {
+@@ -5380,6 +5381,13 @@
+             match protocol.r#type {
+                 Some(Type::REVOKE) => {
+                     let old = self.archive.message(&chat, &target).ok().flatten();
++                    // Patched build: keep what others delete for everyone.
++                    if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
++                        self.edits.remove(&(chat.clone(), target.clone()));
++                        crate::kept_revokes::remember(&self.archive, &chat, &target);
++                        self.emit_message(&chat, &target);
++                        return;
++                    }
                      // A late answer to an edit sent from here must not
                      // replace what the phone did since.
                      self.edits.remove(&(chat.clone(), target.clone()));
--                    if let Ok(true) =
-+                    // Patched build: keep what others delete for everyone.
-+                    if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
-+                        crate::kept_revokes::remember(&self.archive, &chat, &target);
-+                        self.emit_message(&chat, &target);
-+                    } else if let Ok(true) =
-                         self.archive
-                             .set_content(&chat, &target, &Content::Revoked, false)
-                     {
-@@ -6652,13 +6657,13 @@ impl Worker {
+@@ -6901,6 +6909,12 @@
                  );
              }
              for revoked in chat.revoked {
--                if self
--                    .archive
--                    .message(&id, &revoked)
--                    .ok()
--                    .flatten()
--                    .is_some_and(|old| old.content.listable())
--                {
-+                let old = self.archive.message(&id, &revoked).ok().flatten();
 +                // Patched build: keep what others delete for everyone.
++                let old = self.archive.message(&id, &revoked).ok().flatten();
 +                if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
 +                    crate::kept_revokes::remember(&self.archive, &id, &revoked);
 +                    continue;
 +                }
-+                if old.is_some_and(|old| old.content.listable()) {
-                     media_changed_in.insert(id.clone());
-                 }
-                 let _ = self
+                 if self
+                     .archive
+                     .message(&id, &revoked)
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
 new file mode 100644
 index 0000000..9be23bf
@@ -119,22 +111,19 @@ index 0000000..9be23bf
 +        .contains(&line(chat, id))
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index d388da9..9f74d4b 100644
+index 5387a4a..f9baef0 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -29,6 +29,7 @@ pub mod group_admin;
- pub mod i18n;
- pub mod image_cache;
- pub mod image_preview;
+@@ -36,3 +36,4 @@
 +pub mod kept_revokes;
  pub mod lottie;
  #[cfg(target_os = "macos")]
  pub mod macos;
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 3deca29..f72e004 100644
+index 4e456c8..93aad74 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -6460,13 +6460,25 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+@@ -6756,6 +6756,18 @@
          .x
  }
  
@@ -153,6 +142,7 @@ index 3deca29..f72e004 100644
  /// Width of the message footer, including the room its marks take.
  fn footer_width(ui: &egui::Ui, message: &Message, starred: bool, pinned: bool) -> f32 {
      let font = theme::regular(11.0);
+@@ -6762,7 +6774,7 @@
      let time = clock_width(ui, message);
 -    let edited = if message.edited {
 +    let edited = if let Some(note) = footer_note(message) {
@@ -162,7 +152,7 @@ index 3deca29..f72e004 100644
              .size()
              .x
              + 4.0
-@@ -6714,9 +6726,14 @@ fn footer(
+@@ -7008,9 +7020,14 @@
          font.clone(),
          palette.secondary,
      );

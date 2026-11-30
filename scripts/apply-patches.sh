@@ -5,6 +5,12 @@
 # warning, so a change upstream adopts doesn't stop the build; a patch that
 # neither applies nor reverses fails, showing why.
 #
+# When upstream's newer code has moved past a patch, patches/next holds its
+# version for that code under the same name, tried when the patch itself
+# neither applies nor reverses; an empty one there means the newer code
+# already does what the patch did. Once upstream releases that code, the next
+# version replaces the patch and patches/next empties again.
+#
 # Then the optional patches in $1/optional: looks rather than fixes, which a
 # release can go without. One that no longer applies is skipped with a
 # warning instead of stopping the build, and the ones applied are listed in
@@ -14,10 +20,16 @@ set -euo pipefail
 
 for patch in "$1"/*.patch; do
   name=$(basename "$patch")
+  next="$1/next/$name"
   if git apply --check "$patch" 2>/dev/null; then
     git apply --verbose "$patch"
   elif git apply --reverse --check "$patch" 2>/dev/null; then
     echo "::warning title=Patch already upstream::$name is already in upstream and can be removed from patches/"
+  elif [ -e "$next" ] && [ ! -s "$next" ]; then
+    echo "$name: upstream's newer code already does this, so it is skipped"
+  elif [ -s "$next" ] && git apply --check "$next" 2>/dev/null; then
+    echo "$name: applying its version for upstream's newer code, from patches/next"
+    git apply --verbose "$next"
   else
     git apply --verbose "$patch"
   fi

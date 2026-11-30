@@ -1,16 +1,15 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index a018575..fbf8c16 100644
+index d6340e8..5f4e3a6 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1085,6 +1085,7 @@ pub async fn run(
+@@ -1118,5 +1118,6 @@
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
 +    crate::kept_edits::load(&worker.archive);
      worker.backfill();
      worker.backfill_lottie_stickers();
-     worker.backfill_media_albums();
-@@ -5218,6 +5219,12 @@ impl Worker {
+@@ -5411,6 +5412,12 @@
                          let existing = self.archive.message(&chat, &target).ok().flatten();
                          if let Some(existing) = &existing {
                              content.keep_local_paths(&existing.content);
@@ -116,22 +115,19 @@ index 0000000..2b6376a
 +        .cloned()
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 9f74d4b..fb94370 100644
+index f9baef0..8a8ff7c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -29,6 +29,7 @@ pub mod group_admin;
- pub mod i18n;
- pub mod image_cache;
- pub mod image_preview;
+@@ -36,3 +36,4 @@
 +pub mod kept_edits;
  pub mod kept_revokes;
  pub mod lottie;
  #[cfg(target_os = "macos")]
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 1f55b3d..24557cd 100644
+index 9e9b0df..48c0e0f 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -6573,6 +6573,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
+@@ -6869,6 +6869,25 @@
      }
  }
  
@@ -157,7 +153,7 @@ index 1f55b3d..24557cd 100644
  /// Width of the message footer, including the room its marks take.
  fn footer_width(ui: &egui::Ui, message: &Message, starred: bool, pinned: bool) -> f32 {
      let font = theme::regular(11.0);
-@@ -6895,11 +6914,23 @@ fn footer(
+@@ -7189,11 +7208,23 @@
      }
      if let Some(edited) = edited {
          x -= edited.size().x + 4.0;
