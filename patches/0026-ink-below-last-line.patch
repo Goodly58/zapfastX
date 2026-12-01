@@ -1,0 +1,15 @@
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 292e5d7..7c65f8c 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -10191,6 +10191,10 @@ fn rich_body(
+         Some(reserve) => vec2(size.x.max(last_row + 8.0 + reserve), size.y),
+         None => size,
+     };
++    // Patched build: room for ink below the last line. The Arabic face is
++    // enlarged to read as large as Latin text, and its dots and tails reach
++    // past the line, out of the bubble.
++    allocation.y += (laid.galley.mesh_bounds.bottom() - laid.galley.rect.bottom()).max(0.0);
+     if let Some(span) = span {
+         // Span the card width and keep the text left-aligned in own bubbles.
+         allocation.x = allocation.x.max(span);
