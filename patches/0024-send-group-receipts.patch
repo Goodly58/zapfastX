@@ -11,6 +11,44 @@ index 6fa1685..1b90be7 100644
          self.backend.send(Command::MarkRead {
              chat: chat.to_owned(),
              receipts: self.account().settings.send_read_receipts,
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index d854d12..0a0c04e 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -24417,7 +24417,7 @@ mod receipt_tests {
+     }
+ 
+     #[test]
+-    fn reading_a_group_without_blue_ticks_keeps_it_off_the_phone() {
++    fn reading_a_group_without_blue_ticks_tells_the_phone_unless_switched_off() {
+         const GROUP: &str = "120363000000000002@g.us";
+         let (mut worker, _events, _inbox, _wa) = worker();
+         let in_group = |id: &str, timestamp| Message {
+@@ -24425,17 +24425,22 @@ mod receipt_tests {
+             ..incoming(id, timestamp)
+         };
+         worker.store_message(in_group("a", 100), None, None);
++        // Send group receipts off. The switch is process-wide, and every other
++        // test leaves it at its default, on.
++        crate::group_reads::set(false);
+         worker.mark_read(GROUP.into(), false);
++        crate::group_reads::set(true);
+         assert_eq!(worker.archive.chat(GROUP).unwrap().unwrap().unread, 0);
+         assert!(
+             worker.archive.pending_reads().unwrap().is_empty(),
+             "the phone would send the group its read receipts"
+         );
+         worker.store_message(in_group("b", 200), None, None);
+-        worker.mark_read(GROUP.into(), true);
++        worker.mark_read(GROUP.into(), false);
+         assert_eq!(
+             worker.archive.pending_reads().unwrap(),
+-            vec![(GROUP.into(), 200)]
++            vec![(GROUP.into(), 200)],
++            "on, as by default, the phone is told and sends the receipts"
+         );
+     }
+ 
 diff --git a/src/group_reads.rs b/src/group_reads.rs
 index 2ed3d65..f6a5e53 100644
 --- a/src/group_reads.rs
