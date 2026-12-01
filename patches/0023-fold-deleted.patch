@@ -1,0 +1,244 @@
+diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
+index 8b40980..fc38846 100644
+--- a/src/kept_revokes.rs
++++ b/src/kept_revokes.rs
+@@ -103,26 +103,52 @@ pub fn set_cover(on: bool) {
+     COVER.store(on, Ordering::Relaxed);
+ }
+ 
+-/// Covers a kept message until it is hovered, with who deleted it, while
+-/// Settings asks for it. `name` is that person's name as the chat shows it.
+-pub fn cover(
+-    ui: &egui::Ui,
+-    palette: &crate::theme::Palette,
+-    rect: egui::Rect,
+-    hovered: bool,
+-    name: &str,
+-) {
+-    if !COVER.load(Ordering::Relaxed) || hovered {
+-        return;
++/// Whether Settings covers deleted messages: each kept one then folds to a
++/// line saying who deleted it, until it is opened.
++pub fn covering() -> bool {
++    COVER.load(Ordering::Relaxed)
++}
++
++/// The kept messages opened this run. They fold again at the next start.
++fn opened() -> &'static Mutex<HashSet<String>> {
++    static OPENED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
++    OPENED.get_or_init(Default::default)
++}
++
++fn is_open(chat: &str, id: &str) -> bool {
++    opened()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .contains(&line(chat, id))
++}
++
++/// Whether a kept message draws folded: deleted messages are covered and it
++/// has not been opened.
++pub fn folds(message: &Message) -> bool {
++    covering() && contains(&message.chat, &message.id) && !is_open(&message.chat, &message.id)
++}
++
++/// Opens a folded kept message, or folds an open one again.
++pub fn toggle(chat: &str, id: &str) {
++    let line = line(chat, id);
++    let mut opened = opened().lock().unwrap_or_else(PoisonError::into_inner);
++    if !opened.remove(&line) {
++        opened.insert(line);
++    }
++}
++
++/// A kept message as its folded bubble draws it: a deleted message with its
++/// sender, time and reactions, and nothing of what it said.
++pub fn folded(message: &Message) -> Message {
++    Message {
++        content: Content::Revoked,
++        quoted: None,
++        edited: false,
++        mentions: Vec::new(),
++        forwarded: false,
++        thumbnail: None,
++        ..message.clone()
+     }
+-    crate::ui::widgets::privacy_cover(ui, rect, palette.surface_hover, 10.0);
+-    ui.painter().with_clip_rect(rect).text(
+-        rect.left_center() + egui::vec2(12.0, 0.0),
+-        egui::Align2::LEFT_CENTER,
+-        format!("Deleted by {name}"),
+-        crate::theme::regular(13.5),
+-        palette.secondary,
+-    );
+ }
+ 
+ /// Marks a message its sender deleted for everyone and saves the mark.
+@@ -180,3 +206,44 @@ pub fn contains(chat: &str, id: &str) -> bool {
+         .unwrap_or_else(PoisonError::into_inner)
+         .contains(&line(chat, id))
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn a_folded_message_keeps_its_place_but_not_what_it_said() {
++        let mut message =
++            crate::archive::tests::message("15550000701@s.whatsapp.net", "kept", 100, false);
++        message.edited = true;
++        message.reactions.push(crate::model::Reaction {
++            sender: "15550000702@s.whatsapp.net".into(),
++            from_me: false,
++            emoji: "\u{1F44D}".into(),
++        });
++        let folded = folded(&message);
++        assert!(matches!(folded.content, Content::Revoked));
++        assert!(!folded.edited);
++        assert_eq!(
++            (&folded.id, &folded.chat, &folded.sender, folded.timestamp),
++            (
++                &message.id,
++                &message.chat,
++                &message.sender,
++                message.timestamp
++            )
++        );
++        assert_eq!(folded.reactions, message.reactions);
++    }
++
++    #[test]
++    fn a_click_opens_a_kept_message_and_another_folds_it() {
++        let chat = "15550000703@s.whatsapp.net";
++        assert!(!is_open(chat, "kept"));
++        toggle(chat, "kept");
++        assert!(is_open(chat, "kept"));
++        assert!(!is_open(chat, "other"), "only the message clicked opens");
++        toggle(chat, "kept");
++        assert!(!is_open(chat, "kept"));
++    }
++}
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 8fa3a45..292e5d7 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -5170,6 +5170,15 @@ fn bubble(
+     if let Content::DisappearingTimer { seconds } = &message.content {
+         return Some(timer_notice(ui, view, message, *seconds));
+     }
++    // Patched build: with deleted messages covered, a kept one draws as a
++    // deleted message saying who deleted it, until a click opens it.
++    let folded;
++    let message = if album.is_none() && crate::kept_revokes::folds(message) {
++        folded = crate::kept_revokes::folded(message);
++        &folded
++    } else {
++        message
++    };
+     let RunPlace {
+         show_sender,
+         show_avatar,
+@@ -5323,14 +5332,18 @@ fn bubble(
+         if view.screen_privacy.hides(what, response.hovered()) {
+             widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 10.0);
+         }
+-        if crate::kept_revokes::contains(&message.chat, &message.id) {
+-            let who = crate::kept_revokes::revoker(message);
+-            // The sender's push name helps only when the sender deleted it.
+-            let hint = (who == message.sender)
+-                .then_some(message.sender_name.as_deref())
+-                .flatten();
+-            let name = (view.names_or)(&who, hint);
+-            crate::kept_revokes::cover(ui, &view.palette, response.rect, response.hovered(), &name);
++        // Patched build: a click on a covered kept message, off its text and
++        // pictures, opens it or folds it again.
++        if album.is_none()
++            && crate::kept_revokes::covering()
++            && crate::kept_revokes::contains(&message.chat, &message.id)
++        {
++            let response = response
++                .clone()
++                .on_hover_cursor(egui::CursorIcon::PointingHand);
++            if response.clicked() && ui.input(|input| input.pointer.any_click()) {
++                crate::kept_revokes::toggle(&message.chat, &message.id);
++            }
+         }
+     }
+     response
+@@ -6828,10 +6841,22 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+         .x
+ }
+ 
++/// Patched build: who deleted a kept message, as the chat names them.
++fn deleted_by(view: &View<'_>, message: &Message) -> String {
++    let who = crate::kept_revokes::revoker(message);
++    // The sender's push name helps only when the sender deleted it.
++    let hint = (who == message.sender)
++        .then_some(message.sender_name.as_deref())
++        .flatten();
++    (view.names_or)(&who, hint)
++}
++
+ /// Patched build: the footer's word, "deleted" on a message its sender deleted
+ /// for everyone that stays here, and "edited" as upstream.
+ fn footer_note(message: &Message) -> Option<&'static str> {
+-    let deleted = crate::kept_revokes::contains(&message.chat, &message.id);
++    // A folded one already says who deleted it.
++    let deleted = crate::kept_revokes::contains(&message.chat, &message.id)
++        && !matches!(message.content, Content::Revoked);
+     match (deleted, message.edited) {
+         (true, true) => Some("deleted · edited"),
+         (true, false) => Some("deleted"),
+@@ -9046,6 +9071,9 @@ fn content(
+             call_entry(ui, &palette, &entry, view.locale, tint, width, reserve)
+         }
+         Content::Revoked => {
++            // Patched build: a folded kept message says who deleted it, and
++            // that a click shows it.
++            let kept = crate::kept_revokes::contains(&message.chat, &message.id);
+             mirrored_row(
+                 ui,
+                 own,
+@@ -9053,12 +9081,22 @@ fn content(
+                     theme::icon(ui, Icon::Ban, 14.0, palette.dim);
+                 },
+                 |ui| {
+-                    theme::text(
+-                        ui,
+-                        "This message was deleted",
+-                        theme::regular(13.5),
+-                        palette.secondary,
+-                    );
++                    if kept {
++                        theme::text(
++                            ui,
++                            format!("Deleted by {}", deleted_by(view, message)),
++                            theme::regular(13.5),
++                            palette.secondary,
++                        );
++                        theme::text(ui, "Show", theme::regular(13.5), palette.accent);
++                    } else {
++                        theme::text(
++                            ui,
++                            "This message was deleted",
++                            theme::regular(13.5),
++                            palette.secondary,
++                        );
++                    }
+                 },
+             );
+             None
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index cd01f8f..35a842c 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -438,7 +438,7 @@ fn sections(app: &App) -> Vec<Section> {
+         translated(locale, "Cover deleted messages"),
+         translated(
+             locale,
+-            "Messages deleted for everyone stay, covered with who deleted them until you hover. Off shows them, marked deleted.",
++            "Messages deleted for everyone stay, folded to a line saying who deleted them: click one to read it. Off shows them, marked deleted.",
+         ),
+         |settings| &mut settings.cover_deleted,
+     );
