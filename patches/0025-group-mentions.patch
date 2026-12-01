@@ -1,0 +1,415 @@
+diff --git a/src/app.rs b/src/app.rs
+index 9dde609..b237bea 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -3160,6 +3160,15 @@
+ 
+     /// Resolves a mention name without replacing our own name with "You".
+     pub fn mention_name(&self, id: &str) -> String {
++        // Patched build: a mentioned group reads as its name, ours for a
++        // group we are in, else the one its mention came with.
++        if crate::group_mentions::is_group(id) {
++            return self
++                .chat(id)
++                .map(|chat| self.chat_title(chat))
++                .or_else(|| crate::group_mentions::name(id))
++                .unwrap_or_else(|| "group".to_owned());
++        }
+         if id == crate::mentions::ALL_ID {
+             return crate::mentions::ALL_USER.to_owned();
+         }
+@@ -8370,5 +8379,16 @@
+                 }
+             }
+             Action::OpenUrl(url) => {
+-                if let Some((token, video)) = crate::safety::call_link(&url) {
++                // Patched build: a group mention opens the group, when we
++                // are in it.
++                if let Some(group) = crate::group_mentions::from_link(&url) {
++                    if self.chat(group).is_some() {
++                        self.apply(Action::OpenChat(group.to_owned()), ctx);
++                    } else {
++                        self.toast(crate::i18n::gettext(
++                            self.locale,
++                            "You aren't in this group",
++                        ));
++                    }
++                } else if let Some((token, video)) = crate::safety::call_link(&url) {
+                     if crate::calls::group_calls_enabled() {
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index ea0322e..7c5c571 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -1128,4 +1128,5 @@
+     };
+     worker.load_state();
+     crate::kept_revokes::load(&worker.archive);
++    crate::group_mentions::load(&worker.archive);
+     crate::kept_edits::load(&worker.archive);
+@@ -5347,6 +5348,9 @@
+ 
+     /// Returns raw mention tokens and canonical ids.
+     fn mentions_of(&self, raw: &[String]) -> Vec<MentionRef> {
++        // Patched build: keeps the names of mentioned groups that came with
++        // these ids.
++        crate::group_mentions::save(&self.archive);
+         raw.iter()
+             .filter_map(|jid| {
+                 if jid == crate::mentions::ALL_ID {
+@@ -10694,6 +10698,8 @@
+     /// Refreshes stored quote ids and names with current mappings.
+     fn polish(&self, message: &mut Message) {
+         self.polish_poll(message);
++        // Patched build: see `crate::group_mentions::backfill`.
++        crate::group_mentions::backfill(&message.content, &mut message.mentions);
+         if let Some(quoted) = message.quoted.as_mut() {
+             // Patched build: a reply to a whole album shows and opens the
+             // album's first picture (`Archive::quote_album`).
+@@ -13560,6 +13566,8 @@
+     if crate::mentions::flagged(context_of(base).and_then(|context| context.non_jid_mentions)) {
+         crate::mentions::push_everyone_id(&mut ids);
+     }
++    // Patched build: the groups it mentions (see `crate::group_mentions`).
++    crate::group_mentions::extend(&mut ids, context_of(base));
+     ids
+ }
+ 
+diff --git a/src/group_mentions.rs b/src/group_mentions.rs
+new file mode 100644
+index 0000000..6b41bb8
+--- /dev/null
++++ b/src/group_mentions.rs
+@@ -0,0 +1,257 @@
++//! Patched build: a message can mention a group, usually another group of the
++//! same community. Its text carries `@<group id>` (the whole id, `@g.us`
++//! included) and its context the group's id and name. The mention is kept
++//! with the message's person mentions, so it reads as `@<name>`, and clicking
++//! it opens the group.
++//!
++//! The names come with each message, so a group we are not in still reads as
++//! its name. They are kept process-wide, and in the archive's meta table, one
++//! `id\tname` per line, so they survive restarts.
++
++use std::collections::HashMap;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++use crate::archive::Archive;
++
++const META_KEY: &str = "fork_group_mentions";
++/// The link a group mention opens, ahead of the group's id.
++const SCHEME: &str = "zapfast-group:";
++/// The most names kept: the newest replace the oldest.
++const MOST: usize = 500;
++
++fn names() -> &'static Mutex<HashMap<String, String>> {
++    static NAMES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
++    NAMES.get_or_init(Default::default)
++}
++
++/// Whether a name arrived since the archive last saved them.
++static UNSAVED: AtomicBool = AtomicBool::new(false);
++
++/// Whether a mention id names a group.
++pub fn is_group(id: &str) -> bool {
++    id.ends_with("@g.us")
++}
++
++/// Adds the groups a message's context mentions to its mention ids, and
++/// notes their names.
++pub fn extend(
++    ids: &mut Vec<String>,
++    context: Option<&whatsapp_rust::waproto::whatsapp::ContextInfo>,
++) {
++    let Some(context) = context else {
++        return;
++    };
++    for mention in &context.group_mentions {
++        let Some(id) = mention.group_jid.as_deref().filter(|id| is_group(id)) else {
++            continue;
++        };
++        if let Some(name) = mention
++            .group_subject
++            .as_deref()
++            .map(str::trim)
++            .filter(|name| !name.is_empty())
++        {
++            note(id, name);
++        }
++        if !ids.iter().any(|known| known == id) {
++            ids.push(id.to_owned());
++        }
++    }
++}
++
++fn note(id: &str, name: &str) {
++    let mut names = names().lock().unwrap_or_else(PoisonError::into_inner);
++    if names.get(id).map(String::as_str) == Some(name) {
++        return;
++    }
++    if names.len() >= MOST && !names.contains_key(id) {
++        // Which one goes hardly matters: a group still in use is named again
++        // by the next message that mentions it.
++        if let Some(old) = names.keys().next().cloned() {
++            names.remove(&old);
++        }
++    }
++    names.insert(id.to_owned(), name.to_owned());
++    UNSAVED.store(true, Ordering::Relaxed);
++}
++
++/// The name a message last gave a mentioned group.
++pub fn name(id: &str) -> Option<String> {
++    names()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .get(id)
++        .cloned()
++}
++
++/// Restores the names this archive kept, when the backend starts.
++pub fn load(archive: &Archive) {
++    let Ok(Some(stored)) = archive.meta(META_KEY) else {
++        return;
++    };
++    let mut names = names().lock().unwrap_or_else(PoisonError::into_inner);
++    for line in stored.lines() {
++        if let Some((id, name)) = line.split_once('\t') {
++            names
++                .entry(id.to_owned())
++                .or_insert_with(|| name.to_owned());
++        }
++    }
++}
++
++/// Saves the names when one arrived since the last save. Cheap otherwise.
++pub fn save(archive: &Archive) {
++    if !UNSAVED.swap(false, Ordering::Relaxed) {
++        return;
++    }
++    let value = {
++        let names = names().lock().unwrap_or_else(PoisonError::into_inner);
++        let mut lines: Vec<String> = names
++            .iter()
++            .map(|(id, name)| format!("{id}\t{}", name.replace(['\t', '\n', '\r'], " ")))
++            .collect();
++        lines.sort();
++        lines.join("\n")
++    };
++    if let Err(error) = archive.set_meta(META_KEY, &value) {
++        log::warn!("could not save the names of mentioned groups: {error}");
++        UNSAVED.store(true, Ordering::Relaxed);
++    }
++}
++
++/// Adds the groups a message's text mentions to its mentions when it was
++/// filed without them, as messages were before this patch: a group's id in
++/// the text still reads as the group.
++pub fn backfill(content: &crate::model::Content, mentions: &mut Vec<crate::model::MentionRef>) {
++    use crate::model::Content;
++    let text = match content {
++        Content::Text { text, .. } | Content::Interactive { text, .. } => text.as_str(),
++        Content::Image {
++            caption: Some(caption),
++            ..
++        }
++        | Content::Video {
++            caption: Some(caption),
++            ..
++        }
++        | Content::Document {
++            caption: Some(caption),
++            ..
++        } => caption.as_str(),
++        _ => return,
++    };
++    let mut rest = text;
++    while let Some(at) = rest.find('@') {
++        let after = &rest[at + 1..];
++        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
++        if digits >= 5 && after[digits..].starts_with("@g.us") {
++            let user = &after[..digits];
++            if !mentions.iter().any(|mention| mention.user == user) {
++                mentions.push(crate::model::MentionRef {
++                    user: user.to_owned(),
++                    id: format!("{user}@g.us"),
++                });
++            }
++        }
++        rest = after;
++    }
++}
++
++/// The link a mention of group `id` opens.
++pub fn link(id: &str) -> String {
++    format!("{SCHEME}{id}")
++}
++
++/// The group a mention's link opens.
++pub fn from_link(url: &str) -> Option<&str> {
++    url.strip_prefix(SCHEME).filter(|id| is_group(id))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn context(mentions: &[(&str, Option<&str>)]) -> whatsapp_rust::waproto::whatsapp::ContextInfo {
++        let mut context = whatsapp_rust::waproto::whatsapp::ContextInfo::default();
++        context.group_mentions = mentions
++            .iter()
++            .map(|(id, name)| {
++                let mut mention = whatsapp_rust::waproto::whatsapp::GroupMention::default();
++                mention.group_jid = Some((*id).to_owned());
++                mention.group_subject = name.map(str::to_owned);
++                mention
++            })
++            .collect();
++        context
++    }
++
++    #[test]
++    fn a_mentioned_group_joins_the_mentions_with_its_name() {
++        let mut ids = vec!["15550000801@s.whatsapp.net".to_owned()];
++        let context = context(&[
++            ("120363000000000801@g.us", Some("Car Talk")),
++            ("120363000000000801@g.us", Some("Car Talk")),
++            ("120363000000000802@g.us", None),
++            ("15550000803@s.whatsapp.net", Some("Not a group")),
++        ]);
++        extend(&mut ids, Some(&context));
++        assert_eq!(
++            ids,
++            [
++                "15550000801@s.whatsapp.net",
++                "120363000000000801@g.us",
++                "120363000000000802@g.us"
++            ]
++        );
++        assert_eq!(name("120363000000000801@g.us").as_deref(), Some("Car Talk"));
++        assert_eq!(name("120363000000000802@g.us"), None);
++    }
++
++    #[test]
++    fn names_survive_a_restart() {
++        let archive = Archive::in_memory().unwrap();
++        extend(
++            &mut Vec::new(),
++            Some(&context(&[(
++                "120363000000000804@g.us",
++                Some("Spare parts"),
++            )])),
++        );
++        save(&archive);
++        names()
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++            .remove("120363000000000804@g.us");
++        load(&archive);
++        assert_eq!(
++            name("120363000000000804@g.us").as_deref(),
++            Some("Spare parts")
++        );
++    }
++
++    #[test]
++    fn a_message_filed_without_its_group_mention_gets_it_back() {
++        let content =
++            crate::model::Content::text("@120363000000000806@g.us please, not @15550000806");
++        let mut mentions = Vec::new();
++        backfill(&content, &mut mentions);
++        assert_eq!(
++            mentions,
++            [crate::model::MentionRef {
++                user: "120363000000000806".into(),
++                id: "120363000000000806@g.us".into(),
++            }]
++        );
++        backfill(&content, &mut mentions);
++        assert_eq!(mentions.len(), 1, "a mention already there is not doubled");
++    }
++
++    #[test]
++    fn a_mention_link_opens_only_a_group() {
++        let id = "120363000000000805@g.us";
++        assert_eq!(from_link(&link(id)), Some(id));
++        assert_eq!(from_link("zapfast-group:15550000805@s.whatsapp.net"), None);
++        assert_eq!(from_link("https://example.com"), None);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 3e54e89..b78deba 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -29,6 +29,7 @@
+ pub mod emoji;
+ pub mod geo;
+ pub mod group_admin;
++pub mod group_mentions;
+ pub mod group_reads;
+ pub mod i18n;
+ pub mod image_cache;
+diff --git a/src/markup.rs b/src/markup.rs
+index 4914dae..6f997a4 100644
+--- a/src/markup.rs
++++ b/src/markup.rs
+@@ -700,9 +700,13 @@
+                 && let Some((end, mention)) = mention_at(text, i, mentions)
+             {
+                 push_plain(&mut out, &span, &text[plain_start..i]);
++                // Patched build: a group mention links to its group.
++                let group = &text[i + 1..end];
+                 out.push(Span {
+                     text: format!("@{}", mention.name),
+                     mention: true,
++                    link: crate::group_mentions::is_group(group)
++                        .then(|| crate::group_mentions::link(group)),
+                     quote: span.quote,
+                     ..Default::default()
+                 });
+@@ -819,6 +823,11 @@
+         return None;
+     }
+     let mention = mentions.iter().find(|mention| mention.user == digits)?;
+-    Some((at + 1 + digits.len(), mention))
++    let mut end = at + 1 + digits.len();
++    // Patched build: a group mention's text names the whole group id.
++    if text[end..].starts_with("@g.us") {
++        end += "@g.us".len();
++    }
++    Some((end, mention))
+ }
+ 
+@@ -1762,6 +1771,32 @@
+         assert!(links("abc00000000000").is_empty());
+     }
+ 
++    /// ZapFastX: a group mention names the whole group id, and opens the
++    /// group.
++    #[test]
++    fn a_group_mention_becomes_its_name_and_links_to_the_group() {
++        let mentions = [Mention {
++            user: "120363000000000807".into(),
++            name: "Car Talk".into(),
++        }];
++        let text = "@120363000000000807@g.us please";
++        assert_eq!(plain(text, &mentions), "@Car Talk please");
++        let spans = parse(text, &mentions);
++        let mention = spans.iter().find(|span| span.mention).expect("mention");
++        assert_eq!(mention.text, "@Car Talk");
++        assert_eq!(
++            mention.link.as_deref(),
++            Some("zapfast-group:120363000000000807@g.us")
++        );
++        assert!(
++            spans.iter().all(|span| !span
++                .link
++                .as_deref()
++                .is_some_and(|link| link.starts_with("mailto:"))),
++            "the group id is not an email address"
++        );
++    }
++
+     #[test]
+     fn mentions_become_names() {
+         let mentions = [Mention {
