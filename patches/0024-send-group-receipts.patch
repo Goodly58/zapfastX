@@ -1,0 +1,107 @@
+diff --git a/src/app.rs b/src/app.rs
+index 6fa1685..1b90be7 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -6223,7 +6223,7 @@ impl App {
+             known.unread_mention = None;
+         }
+         // Clear local unread state regardless of receipt settings.
+-        crate::group_reads::set(self.settings.sync_group_reads);
++        crate::group_reads::set(self.settings.send_group_receipts);
+         self.backend.send(Command::MarkRead {
+             chat: chat.to_owned(),
+             receipts: self.account().settings.send_read_receipts,
+diff --git a/src/group_reads.rs b/src/group_reads.rs
+index 2ed3d65..f6a5e53 100644
+--- a/src/group_reads.rs
++++ b/src/group_reads.rs
+@@ -1,13 +1,13 @@
+ //! ZapFastX: whether reading a group here tells the phone while read
+ //! receipts are off. The phone applies the read and then sends the group its
+-//! read receipts itself, as WhatsApp's own apps always do in groups, so by
+-//! default it is not told and keeps the group unread.
++//! read receipts itself, as WhatsApp's own apps always do in groups. On by
++//! default; off, the phone is not told and keeps the group unread.
+ 
+ use std::sync::atomic::{AtomicBool, Ordering};
+ 
+-static SYNC: AtomicBool = AtomicBool::new(false);
++static SYNC: AtomicBool = AtomicBool::new(true);
+ 
+-/// Follows Settings → Privacy → Sync group reads to phone.
++/// Follows Settings → Privacy → Send group receipts.
+ pub fn set(sync: bool) {
+     SYNC.store(sync, Ordering::Relaxed);
+ }
+diff --git a/src/settings.rs b/src/settings.rs
+index 149242b..38ad5d1 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -511,9 +511,10 @@ pub struct Settings {
+     pub auto_download: bool,
+     /// Show the default doodle wallpaper behind conversations.
+     pub show_wallpaper: bool,
+-    /// ZapFastX: tell the phone about groups read here even with read
+-    /// receipts off (see `crate::group_reads`).
+-    pub sync_group_reads: bool,
++    /// ZapFastX: groups read here send their read receipts, through the
++    /// phone, even with read receipts off (see `crate::group_reads`). On by
++    /// default, as in WhatsApp's own apps.
++    pub send_group_receipts: bool,
+     /// ZapFastX: cover messages deleted for everyone until hovered.
+     pub cover_deleted: bool,
+     /// ZapFastX: with read receipts off, a reply sends the read receipts for
+@@ -639,7 +640,7 @@ impl Default for Settings {
+             send_typing: true,
+             auto_download: true,
+             show_wallpaper: true,
+-            sync_group_reads: false,
++            send_group_receipts: true,
+             cover_deleted: false,
+             receipts_on_reply: false,
+             wallpaper_color: WallpaperColor::Theme,
+@@ -1100,6 +1101,17 @@ mod tests {
+         assert!(settings.group_sounds);
+     }
+ 
++    /// ZapFastX: groups send their read receipts unless turned off, even for
++    /// settings saved while the switch was "Sync group reads to phone".
++    #[test]
++    fn group_receipts_are_sent_by_default() {
++        assert!(Settings::default().send_group_receipts);
++        let older: Settings = serde_json::from_str(r#"{"sync_group_reads":false}"#).unwrap();
++        assert!(older.send_group_receipts);
++        let off: Settings = serde_json::from_str(r#"{"send_group_receipts":false}"#).unwrap();
++        assert!(!off.send_group_receipts);
++    }
++
+     /// Settings written before the font could be chosen draw with the
+     /// platform's; the choice is saved by name.
+     #[test]
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 35a842c..c403b95 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -600,18 +600,18 @@ fn sections(app: &App) -> Vec<Section> {
+         |settings| &mut settings.send_read_receipts,
+     );
+     privacy.toggle(
+-        translated(locale, "Sync group reads to phone"),
++        translated(locale, "Send group receipts"),
+         translated(
+             locale,
+-            "With read receipts off, a group you read here stays unread on your phone. On clears it there too, but your phone then sends the group your read receipts.",
++            "Group members see when you've read their messages, and the group shows as read on your phone too. Only matters while Send read receipts is off.",
+         ),
+-        |settings| &mut settings.sync_group_reads,
++        |settings| &mut settings.send_group_receipts,
+     );
+     privacy.toggle(
+         translated(locale, "Send read receipts when I reply"),
+         translated(
+             locale,
+-            "With read receipts off, replying in a chat lets people there see you read what came before your reply. One-to-one chats only while your account's read receipts are on.",
++            "With Send group receipts off, replying in a group still shows you read the messages before your reply.",
+         ),
+         |settings| &mut settings.receipts_on_reply,
+     );
