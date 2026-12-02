@@ -1,0 +1,347 @@
+diff --git a/docs/_guide/using-zapfast.md b/docs/_guide/using-zapfast.md
+index 6bb17ddd..283f0846 100644
+--- a/docs/_guide/using-zapfast.md
++++ b/docs/_guide/using-zapfast.md
+@@ -509,7 +509,8 @@
+ empty space around the picture, or Escape, closes the viewer. It also closes
+ when its chat is removed, becomes locked outside the unlocked folder, or when
+ you close the locked folder. **Save as…** in a downloaded attachment's
+-right-click menu keeps a copy wherever you choose.
++right-click menu keeps a copy wherever you choose. **Show in folder** opens
++the attachment's folder and selects the file when the file manager supports it.
+ 
+ A motion photo has a play button in its corner. Click it to download the short
+ clip to the local cache and play it over the photo, muted and in a loop; click
+diff --git a/src/app.rs b/src/app.rs
+index 03b7a94c..063436c0 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -5018,6 +5018,10 @@
+                 // accepts a static key, so unknown errors stay as the worker
+                 // wrote them.
+                 let shown = match message.as_str() {
++                    "This file is no longer on this computer. Download it again." => crate::i18n::gettext(
++                        self.locale,
++                        "This file is no longer on this computer. Download it again.",
++                    ).into_owned(),
+                     "This chat already has three pinned messages" => crate::i18n::gettext(
+                         self.locale,
+                         "This chat already has three pinned messages",
+@@ -8289,7 +8293,18 @@
+                     }
+                 } else {
+                     self.toast("For safety, open this file yourself from its folder");
+-                    if let Some(folder) = path.parent() {
++                    // Patched build: with the file selected in it.
++                    let shown = path
++                        .is_file()
++                        .then(|| self.shown_file_message(&path))
++                        .flatten();
++                    if let Some((chat, message)) = shown {
++                        self.actions.push(Action::ShowFileInFolder {
++                            chat,
++                            message,
++                            path,
++                        });
++                    } else if let Some(folder) = path.parent() {
+                         self.actions.push(Action::OpenFolder(folder.to_owned()));
+                     }
+                 }
+@@ -8319,6 +8334,17 @@
+             Action::SaveAttachments { files } => {
+                 self.backend.send(Command::SaveAttachments { files });
+             }
++            Action::ShowFileInFolder {
++                chat,
++                message,
++                path,
++            } => {
++                self.backend.send(Command::ShowFileInFolder {
++                    chat,
++                    message,
++                    path,
++                });
++            }
+             Action::OpenFolder(path) => {
+                 if path.is_dir() {
+                     if let Err(error) = open::that_detached(&path) {
+@@ -10625,6 +10651,17 @@
+         }
+     }
+ 
++    /// Patched build: the open chat's message whose own attachment is the
++    /// file at `path`, as (chat, message).
++    fn shown_file_message(&self, path: &std::path::Path) -> Option<(ChatId, String)> {
++        let chat = self.open_chat.as_ref()?;
++        let shown = &self.conversations.get(chat)?.messages;
++        shown
++            .iter()
++            .find(|message| message.content.place_of_file(path) == Some(None))
++            .map(|message| (chat.clone(), message.id.clone()))
++    }
++
+     pub fn toast_error(&mut self, message: impl Into<String>) {
+         let message = message.into();
+         let said = self.toast_said(&message);
+diff --git a/src/backend.rs b/src/backend.rs
+index 2e1682d6..848db4c4 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -802,6 +802,12 @@
+     /// Opens the log, or shows it in its folder, off the interface thread;
+     /// only a failure reports back.
+     OpenLog(PathBuf),
++    /// Shows a downloaded attachment in its folder off the interface thread.
++    ShowFileInFolder {
++        chat: ChatId,
++        message: String,
++        path: PathBuf,
++    },
+     /// Asks for one folder, then saves every named attachment into it.
+     SaveAttachments {
+         files: Vec<(std::path::PathBuf, String)>,
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 154e4968..31581d43 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -8218,6 +8218,34 @@
+                 card,
+                 path,
+             } => self.attachment_missing(&chat, &message, card, &path),
++            Command::ShowFileInFolder {
++                chat,
++                message,
++                path,
++            } => {
++                let events = self.events.clone();
++                let waker = self.waker.clone();
++                let commands = self.commands.clone();
++                tokio::task::spawn_blocking(move || match crate::opener::show_in_folder(&path) {
++                    Ok(()) => {}
++                    Err(crate::opener::RevealError::Missing) => {
++                        let _ = commands.send(Command::AttachmentMissing {
++                            chat,
++                            message,
++                            card: None,
++                            path,
++                        });
++                        let _ = events.send(Event::Error(
++                            "This file is no longer on this computer. Download it again.".into(),
++                        ));
++                        waker.wake();
++                    }
++                    Err(crate::opener::RevealError::Other(error)) => {
++                        let _ = events.send(Event::Error(error));
++                        waker.wake();
++                    }
++                });
++            }
+             Command::OpenLog(path) => {
+                 let events = self.events.clone();
+                 let waker = self.waker.clone();
+@@ -27814,6 +27842,29 @@
+         row.content.media().unwrap().path.clone()
+     }
+ 
++    #[tokio::test]
++    async fn showing_a_missing_attachment_restores_its_download() {
++        let (mut worker, _events, mut commands, _) = receipt_tests::worker();
++        let gone = worker.dirs.media_cache_dir().join("gone.jpg");
++        let row = stored(&worker, &gone);
++        worker
++            .handle_command(Command::ShowFileInFolder {
++                chat: row.chat.clone(),
++                message: row.id.clone(),
++                path: gone.clone(),
++            })
++            .await;
++        let command = tokio::time::timeout(std::time::Duration::from_secs(2), commands.recv())
++            .await
++            .unwrap()
++            .unwrap();
++        assert!(
++            matches!(&command, Command::AttachmentMissing { chat, message, card: None, path } if chat == &row.chat && message == &row.id && path == &gone)
++        );
++        worker.handle_command(command).await;
++        assert_eq!(path_of(&worker, &row), None);
++    }
++
+     #[test]
+     fn a_failed_open_gives_the_message_its_download_back() {
+         let (mut worker, events, _, _) = receipt_tests::worker();
+diff --git a/src/model.rs b/src/model.rs
+index a93adb71..f9e933d6 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -2962,6 +2962,11 @@
+     /// takes it, and says so when neither works.
+     OpenLog(PathBuf),
+     OpenFolder(PathBuf),
++    ShowFileInFolder {
++        chat: ChatId,
++        message: String,
++        path: PathBuf,
++    },
+     /// Saves a copy of a downloaded attachment where the person chooses.
+     ExportChat {
+         chat: ChatId,
+diff --git a/src/opener.rs b/src/opener.rs
+index d0566d8f..22cee680 100644
+--- a/src/opener.rs
++++ b/src/opener.rs
+@@ -10,6 +10,77 @@
+ 
+ use std::path::Path;
+ 
++#[derive(Debug, PartialEq)]
++pub enum RevealError {
++    Missing,
++    Other(String),
++}
++
++/// Opens the containing folder, selecting the file when the platform supports it.
++pub fn show_in_folder(path: &Path) -> Result<(), RevealError> {
++    match path.metadata() {
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
++            return Err(RevealError::Missing);
++        }
++        Err(error) => return Err(RevealError::Other(error.to_string())),
++        Ok(metadata) if !metadata.is_file() => {
++            return Err(RevealError::Other("The file is unavailable".into()));
++        }
++        Ok(_) => {}
++    }
++    #[cfg(target_os = "windows")]
++    let result = explorer_command(path)
++        .spawn()
++        .map(|_| ())
++        .map_err(|error| error.to_string());
++    #[cfg(target_os = "macos")]
++    let result = std::process::Command::new("open")
++        .arg("-R")
++        .arg(path)
++        .status()
++        .map_err(|error| error.to_string())
++        .and_then(|status| {
++            if status.success() {
++                Ok(())
++            } else {
++                Err(format!("open failed ({status})"))
++            }
++        });
++    #[cfg(all(unix, not(target_os = "macos")))]
++    let result = linux::show_items(path);
++    #[cfg(not(any(unix, target_os = "windows")))]
++    let result: Result<(), String> = Err("Unsupported platform".into());
++    result
++        .or_else(|error| {
++            let folder = path.parent().ok_or(error)?;
++            #[cfg(all(unix, not(target_os = "macos")))]
++            let result = open::that_detached_with_timeout(folder, linux::LAUNCH_GRACE);
++            #[cfg(not(all(unix, not(target_os = "macos"))))]
++            let result = open::that_detached(folder);
++            result.map_err(|error| error.to_string())
++        })
++        .map_err(RevealError::Other)
++}
++
++#[cfg(target_os = "windows")]
++fn explorer_command(path: &Path) -> std::process::Command {
++    use std::os::windows::process::CommandExt;
++    let mut command = std::process::Command::new("explorer.exe");
++    command.raw_arg(select_argument(path));
++    command
++}
++
++/// Explorer's `/select,` with the path always quoted: Explorer ends an
++/// unquoted path at its first comma, and the standard library quotes an
++/// argument only when it holds a space. Windows paths cannot hold a quote.
++#[cfg(target_os = "windows")]
++fn select_argument(path: &Path) -> std::ffi::OsString {
++    let mut argument = std::ffi::OsString::from("/select,\"");
++    argument.push(path.as_os_str());
++    argument.push("\"");
++    argument
++}
++
+ /// Opens `path` in its default application or, failing that, shows it in its
+ /// folder. Blocks for up to a few seconds per attempt, so call it off the
+ /// interface thread. The error names the file so the reader can go there.
+@@ -157,8 +228,11 @@
+     /// Asks the file manager to show the file selected in its folder.
+     pub(super) fn show_items(path: &Path) -> Result<(), String> {
+         let uri = file_uri(path);
+-        let connection =
+-            zbus::blocking::Connection::session().map_err(|error| error.to_string())?;
++        let connection = zbus::blocking::connection::Builder::session()
++            .map_err(|error| error.to_string())?
++            .method_timeout(LAUNCH_GRACE)
++            .build()
++            .map_err(|error| error.to_string())?;
+         connection
+             .call_method(
+                 Some("org.freedesktop.FileManager1"),
+@@ -195,6 +269,32 @@
+     use super::*;
+     use std::cell::Cell;
+ 
++    #[cfg(target_os = "windows")]
++    #[test]
++    fn explorer_selects_the_full_file_path() {
++        let path = Path::new(r"C:\Users\Example User\Documents\lesson, 1.pptx");
++        let command = explorer_command(path);
++        assert_eq!(command.get_program(), "explorer.exe");
++        assert_eq!(
++            select_argument(path),
++            r#"/select,"C:\Users\Example User\Documents\lesson, 1.pptx""#
++        );
++        // A comma with no space beside it still stays inside the path.
++        assert_eq!(
++            select_argument(Path::new(r"C:\media\a,b.jpg")),
++            r#"/select,"C:\media\a,b.jpg""#
++        );
++    }
++
++    #[test]
++    fn a_missing_attachment_is_reported() {
++        let dir = tempfile::tempdir().unwrap();
++        assert_eq!(
++            show_in_folder(&dir.path().join("missing.pdf")),
++            Err(RevealError::Missing)
++        );
++    }
++
+     #[test]
+     fn the_first_attempt_that_works_ends_the_chain() {
+         let tried = Cell::new(0);
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 7c65f8cc..48d4ad9c 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -8110,15 +8110,17 @@
+                         name: attachment_name(&message.content, path),
+                     });
+                 }
+-                if let Some(folder) = path.parent()
+-                    && widgets::menu_item(
+-                        ui,
+-                        &palette,
+-                        Some(Icon::FileText),
+-                        &crate::i18n::gettext(view.locale, "Show in folder"),
+-                    )
+-                {
+-                    actions.push(Action::OpenFolder(folder.to_path_buf()));
++                if widgets::menu_item(
++                    ui,
++                    &palette,
++                    Some(Icon::FileText),
++                    &crate::i18n::gettext(view.locale, "Show in folder"),
++                ) {
++                    actions.push(Action::ShowFileInFolder {
++                        chat: chat.clone(),
++                        message: message.id.clone(),
++                        path: path.clone(),
++                    });
+                 }
+             }
+             None => {

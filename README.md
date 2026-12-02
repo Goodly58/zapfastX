@@ -29,7 +29,7 @@
   <img src="docs/updates.png" width="49%" alt="Each upstream release is patched and offered as an update">
 </p>
 
-**Also:** optional clean-up of media downloaded more than 3 months ago (Settings → Files, off by default). Media from deleted messages is always kept, by Clear too.
+**Also:** optional clean-up of media downloaded more than 3 months ago (Settings → Files, off by default). Media from deleted messages is always kept, by Clear too. Downloaded files get readable names: a document keeps its own name, in any script, and a photo or voice note says when it was sent.
 
 Everything else is upstream ZapFast. The changes are in [`patches/`](patches).
 
