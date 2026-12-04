@@ -16,7 +16,7 @@ index 063436c0..36aa6c21 100644
          self.files.flush(fastframe_file::FLUSH_TIMEOUT);
      }
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 1d1397e0..84862c3e 100644
+index 1d1397e0..3e5fc7dc 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -43,5 +43,6 @@
@@ -99,7 +99,19 @@ index 1d1397e0..84862c3e 100644
      /// Serial background phone-history prefetch.
      prefetch: prefetch::State,
      chat_export: chat_export::State,
-@@ -7001,6 +7028,11 @@
+@@ -6220,6 +6247,11 @@
+         if poll_baseline && let Err(error) = self.archive.mark_poll_history(&chat, &message.id) {
+             log::warn!("could not store a live poll baseline: {error}");
+         }
++        // Patched build: a quiet chat's next message is the one to ask the
++        // phone from for what went missing before it.
++        if is_new && !sending {
++            self.catch_up_arrived(&chat, &message);
++        }
+         // History is filed elsewhere, so this is a live message, ours or
+         // theirs. A duplicate delivery or one older than the archiving does
+         // not bring the chat back.
+@@ -7001,6 +7033,11 @@
                      let Some(request) = self.pending_older.remove(&chat) else {
                          continue;
                      };
@@ -111,7 +123,7 @@ index 1d1397e0..84862c3e 100644
                      if request.background {
                          // A background page fills the archive without moving
                          // the view. The app only learns that the archive holds
-@@ -7418,6 +7450,11 @@
+@@ -7418,6 +7455,11 @@
  
      /// Applies a UI or task command after checking current send permissions.
      async fn handle_command(&mut self, command: Command) {
@@ -123,7 +135,7 @@ index 1d1397e0..84862c3e 100644
          let destination = match &command {
              Command::SendText { chat, .. }
              | Command::ReplyInteractive { chat, .. }
-@@ -21055,6 +21092,8 @@
+@@ -21055,6 +21097,8 @@
              receipts_pruned: Instant::now(),
              early: Default::default(),
              link_watch: Default::default(),
@@ -134,22 +146,26 @@ index 1d1397e0..84862c3e 100644
          worker.archive.set_meta("me_pn", ME).unwrap();
 diff --git a/src/backend/worker/catch_up.rs b/src/backend/worker/catch_up.rs
 new file mode 100644
-index 00000000..d2e31536
+index 00000000..2249ef06
 --- /dev/null
 +++ b/src/backend/worker/catch_up.rs
-@@ -0,0 +1,302 @@
-+//! Patched build: asks the phone again for the newest messages of recent
-+//! chats, after messages may have gone missing.
+@@ -0,0 +1,507 @@
++//! Patched build: asks the phone again for messages that went missing.
 +//!
 +//! A worker that got stuck, or was still busy when ZapFast quit, loses what
 +//! the WhatsApp library had queued for it, and WhatsApp counts those
 +//! messages as delivered, so it never sends them again (`crate::stall_guard`
-+//! leaves a note when that happens). The phone still has them. Once
-+//! connected, this asks it, one chat at a time, for the newest page of each
-+//! chat that was active in the week before the note's time, and a page
-+//! further back while every message a page brings is new. What comes is
-+//! filed like any phone history and shown in its place. The note goes when
-+//! every chat was asked.
++//! leaves a note when that happens). The phone still has them, and sends a
++//! chat's messages from before one it holds. Once connected, this asks it,
++//! one chat at a time, for the page before the newest message of each chat
++//! that was active in the week before the note's time, and a page further
++//! back while every message a page brings is new. A chat with nothing newer
++//! than the note's time has no message after the gap to ask from: it waits,
++//! in a note of its own, for its next message, and is asked from that one.
++//! What comes is filed like any phone history and shown in its place.
++
++use std::collections::BTreeSet;
++use std::path::{Path, PathBuf};
 +
 +use super::*;
 +
@@ -157,23 +173,34 @@ index 00000000..d2e31536
 +const MOST_CHATS: usize = 40;
 +/// How long before the note's time a chat's last activity may be.
 +const RECENT: i64 = 7 * 24 * 60 * 60;
++/// How long a quiet chat waits for its next message before it is given up.
++const WAIT_AT_MOST: i64 = 30 * 24 * 60 * 60;
 +/// Pages asked per chat at most.
 +const MOST_PAGES: u32 = 4;
 +/// Rest between one chat's answer and the next request, so the phone is not
 +/// rushed.
 +const PACE: Duration = Duration::from_secs(5);
++/// Newest rows looked through for a message the phone knows to ask from.
++const LOOK_BACK: usize = 20;
++/// The note of quiet chats waiting for their next message.
++const WAITING_NOTE: &str = "missed-chats";
 +
 +#[derive(Default)]
 +pub(super) struct State {
-+    /// The chats still to ask, read from the note once connected; `None`
-+    /// until then.
-+    queue: Option<VecDeque<Owed>>,
++    /// The notes were read in this session.
++    loaded: bool,
++    /// The chats to ask, each from a message it holds.
++    queue: VecDeque<(Owed, Anchor)>,
 +    asking: Option<Asking>,
 +    due: Option<Instant>,
++    /// The queue holds the sweep the missed-messages note asked for.
++    sweeping: bool,
++    /// The sweep sent a request.
++    swept: bool,
 +    /// The phone answered at least one page.
 +    answered: bool,
-+    /// Every chat was asked in this session.
-+    done: bool,
++    /// Quiet chats waiting for their next message.
++    waiting: Waiting,
 +}
 +
 +/// A chat to ask, with the time of its newest message from before the
@@ -183,10 +210,86 @@ index 00000000..d2e31536
 +    known: i64,
 +}
 +
++/// The message a request asks for the page before.
++#[derive(Debug, PartialEq)]
++struct Anchor {
++    id: String,
++    from_me: bool,
++    timestamp: i64,
++}
++
++impl Anchor {
++    fn of(message: &Message) -> Self {
++        Self {
++            id: message.id.clone(),
++            from_me: message.from_me,
++            timestamp: message.timestamp,
++        }
++    }
++
++    /// Whether the phone holds `message`: rows ZapFast made itself, and our
++    /// own messages still on their way, are not the phone's.
++    fn usable(message: &Message) -> bool {
++        !message.id.starts_with("zapfast-")
++            && !(message.from_me && message.status == Delivery::Pending)
++    }
++}
++
 +struct Asking {
 +    chat: Owed,
 +    serial: u64,
 +    pages: u32,
++}
++
++/// Quiet chats waiting for their next message, and the time from which
++/// their messages may be missing.
++#[derive(Default, Debug, PartialEq)]
++struct Waiting {
++    since: i64,
++    chats: BTreeSet<ChatId>,
++}
++
++impl Waiting {
++    fn read(path: &Path) -> Self {
++        let Ok(text) = std::fs::read_to_string(path) else {
++            return Self::default();
++        };
++        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
++        let Some(since) = lines.next().and_then(|line| line.parse().ok()) else {
++            return Self::default();
++        };
++        Self {
++            since,
++            chats: lines.map(str::to_owned).collect(),
++        }
++    }
++
++    fn write(&self, path: &Path) {
++        if self.chats.is_empty() {
++            crate::stall_guard::clear(path);
++            return;
++        }
++        let mut text = format!("{}\n", self.since);
++        for chat in &self.chats {
++            text.push_str(chat);
++            text.push('\n');
++        }
++        if let Err(error) = std::fs::write(path, text) {
++            log::warn!("could not note the chats waiting for a message: {error}");
++        }
++    }
++
++    fn add(&mut self, since: i64, chats: impl IntoIterator<Item = ChatId>) {
++        let before = self.chats.len();
++        self.chats.extend(chats);
++        if self.chats.len() > before {
++            self.since = if before == 0 {
++                since
++            } else {
++                self.since.min(since)
++            };
++        }
++    }
 +}
 +
 +impl State {
@@ -199,31 +302,49 @@ index 00000000..d2e31536
 +}
 +
 +impl Worker {
-+    fn catch_up_note(&self) -> std::path::PathBuf {
++    fn catch_up_note(&self) -> PathBuf {
 +        crate::stall_guard::marker(&self.dirs.state)
 +    }
 +
-+    /// Asks for the next chat when the note asks for a catch-up, the link is
-+    /// up and no other history request is out. Runs on the five-second tick.
++    fn waiting_note(&self) -> PathBuf {
++        self.dirs.state.join(WAITING_NOTE)
++    }
++
++    /// Reads the notes once: the sweep the missed-messages note asks for
++    /// goes in the queue, and its quiet chats join those already waiting.
++    fn load_catch_up(&mut self) {
++        if std::mem::replace(&mut self.catch_up.loaded, true) {
++            return;
++        }
++        let path = self.waiting_note();
++        let mut waiting = Waiting::read(&path);
++        if !waiting.chats.is_empty() && waiting.since < crate::util::now() - WAIT_AT_MOST {
++            log::info!("quiet chats waited a month for a message; no longer waiting");
++            waiting = Waiting::default();
++        }
++        if let Some(since) = crate::stall_guard::missed_since(&self.catch_up_note()) {
++            let (asked, quiet) = self.catch_up_chats(since);
++            log::info!(
++                "messages may have gone missing; asking the phone about {} recent chats, {} quiet ones wait for their next message",
++                asked.len(),
++                quiet.len()
++            );
++            self.catch_up.queue.extend(asked);
++            self.catch_up.sweeping = true;
++            waiting.add(since, quiet);
++        }
++        waiting.write(&path);
++        self.catch_up.waiting = waiting;
++    }
++
++    /// Asks for the next chat in the queue when the link is up and no other
++    /// history request is out. Runs on the five-second tick.
 +    pub(super) fn pump_catch_up(&mut self) {
-+        if self.catch_up.done
-+            || !matches!(self.status, LinkStatus::Connected)
-+            || self.client.is_none()
-+        {
++        self.load_catch_up();
++        if !matches!(self.status, LinkStatus::Connected) || self.client.is_none() {
 +            return;
 +        }
 +        let now = Instant::now();
-+        if self.catch_up.queue.is_none() {
-+            let Some(since) = crate::stall_guard::missed_since(&self.catch_up_note()) else {
-+                return;
-+            };
-+            let chats = self.catch_up_chats(since);
-+            log::info!(
-+                "messages may have gone missing; asking the phone for the newest messages of {} recent chats",
-+                chats.len()
-+            );
-+            self.catch_up.queue = Some(chats);
-+        }
 +        // A request the reader took over, or that timed out or failed, has
 +        // left the queue of requests: its turn is over.
 +        if let Some(asking) = &self.catch_up.asking
@@ -242,31 +363,37 @@ index 00000000..d2e31536
 +        {
 +            return;
 +        }
-+        let Some(chat) = self.catch_up.queue.as_mut().and_then(VecDeque::pop_front) else {
-+            // A phone that answered nothing (offline, say) leaves the note
-+            // for the next start.
-+            if self.catch_up.answered {
-+                log::info!("caught up with the phone");
-+                crate::stall_guard::clear(&self.catch_up_note());
-+            } else {
-+                log::warn!(
-+                    "the phone answered no catch-up request; asking again at the next start"
-+                );
-+            }
-+            self.catch_up = State {
-+                done: true,
-+                ..State::default()
-+            };
++        let Some((chat, from)) = self.catch_up.queue.pop_front() else {
++            self.end_sweep();
 +            return;
 +        };
-+        // The newest page: from now, with no message to start from.
-+        self.ask_catch_up(chat, String::new(), false, crate::util::now(), 1);
++        self.catch_up.swept |= self.catch_up.sweeping;
++        self.ask_catch_up(chat, from, 1);
 +    }
 +
-+    /// The chats to ask after messages may have gone missing from `since`.
-+    fn catch_up_chats(&self, since: i64) -> VecDeque<Owed> {
++    /// Clears the missed-messages note once its sweep is through, unless
++    /// the phone answered none of it (offline, say): the next start asks
++    /// again. The quiet chats keep waiting in their own note.
++    fn end_sweep(&mut self) {
++        if !std::mem::take(&mut self.catch_up.sweeping) {
++            return;
++        }
++        if self.catch_up.answered || !self.catch_up.swept {
++            log::info!("caught up with the phone");
++            crate::stall_guard::clear(&self.catch_up_note());
++        } else {
++            log::warn!("the phone answered no catch-up request; asking again at the next start");
++        }
++    }
++
++    /// The chats to ask after messages may have gone missing from `since`,
++    /// each from its newest message, and the quiet ones with nothing newer
++    /// than `since` to ask from.
++    fn catch_up_chats(&self, since: i64) -> (Vec<(Owed, Anchor)>, Vec<ChatId>) {
 +        let chats = self.archive.chats().unwrap_or_default();
-+        chats
++        let mut asked = Vec::new();
++        let mut quiet = Vec::new();
++        for chat in chats
 +            .into_iter()
 +            .filter(|chat| {
 +                crate::model::ChatKind::from_id(&chat.id) != crate::model::ChatKind::Broadcast
@@ -274,20 +401,68 @@ index 00000000..d2e31536
 +                    && self.canonical_str(&chat.id) == chat.id
 +            })
 +            .take(MOST_CHATS)
-+            .map(|chat| {
-+                let known = self
-+                    .archive
-+                    .messages(&chat.id, Some((since.saturating_add(1), "")), 1)
-+                    .ok()
-+                    .and_then(|rows| rows.last().map(|row| row.timestamp))
-+                    .unwrap_or(i64::MIN);
-+                Owed { id: chat.id, known }
-+            })
-+            .collect()
++        {
++            let newest = self
++                .archive
++                .messages(&chat.id, None, LOOK_BACK)
++                .unwrap_or_default()
++                .iter()
++                .rev()
++                .find(|row| Anchor::usable(row))
++                .filter(|row| row.timestamp > since)
++                .map(Anchor::of);
++            match newest {
++                Some(from) => asked.push((
++                    Owed {
++                        known: self.known_before(&chat.id, since),
++                        id: chat.id,
++                    },
++                    from,
++                )),
++                None => quiet.push(chat.id),
++            }
++        }
++        (asked, quiet)
 +    }
 +
-+    fn ask_catch_up(&mut self, chat: Owed, id: String, from_me: bool, timestamp: i64, pages: u32) {
-+        if self.request_history(chat.id.clone(), id, from_me, timestamp, false, true) {
++    /// The time of `chat`'s newest message from before `since`.
++    fn known_before(&self, chat: &str, since: i64) -> i64 {
++        self.archive
++            .messages(chat, Some((since.saturating_add(1), "")), 1)
++            .ok()
++            .and_then(|rows| rows.last().map(|row| row.timestamp))
++            .unwrap_or(i64::MIN)
++    }
++
++    /// A live message was filed. A quiet chat's first message after the gap
++    /// is the one to ask from: what went missing came before it.
++    pub(super) fn catch_up_arrived(&mut self, chat: &str, message: &Message) {
++        self.load_catch_up();
++        let since = self.catch_up.waiting.since;
++        if message.timestamp <= since
++            || !Anchor::usable(message)
++            || !self.catch_up.waiting.chats.remove(chat)
++        {
++            return;
++        }
++        self.catch_up.waiting.write(&self.waiting_note());
++        log::info!("a quiet chat's next message came; asking the phone for what came before it");
++        let owed = Owed {
++            id: chat.to_owned(),
++            known: self.known_before(chat, since),
++        };
++        self.catch_up.queue.push_back((owed, Anchor::of(message)));
++    }
++
++    fn ask_catch_up(&mut self, chat: Owed, from: Anchor, pages: u32) {
++        if self.request_history(
++            chat.id.clone(),
++            from.id,
++            from.from_me,
++            from.timestamp,
++            false,
++            true,
++        ) {
 +            self.catch_up.asking = Some(Asking {
 +                chat,
 +                serial: self.older_serial,
@@ -317,11 +492,7 @@ index 00000000..d2e31536
 +            .filter(|row| row.timestamp > asking.chat.known)
 +            .collect();
 +        let further = (fresh.len() >= asked && asking.pages < MOST_PAGES)
-+            .then(|| {
-+                fresh
-+                    .first()
-+                    .map(|row| (row.id.clone(), row.from_me, row.timestamp))
-+            })
++            .then(|| fresh.iter().find(|row| Anchor::usable(row)).map(Anchor::of))
 +            .flatten();
 +        if !fresh.is_empty() {
 +            for message in &mut fresh {
@@ -334,9 +505,9 @@ index 00000000..d2e31536
 +                complete: false,
 +            });
 +        }
-+        if let Some((id, from_me, timestamp)) = further {
++        if let Some(from) = further {
 +            self.catch_up.due = None;
-+            self.ask_catch_up(asking.chat, id, from_me, timestamp, asking.pages + 1);
++            self.ask_catch_up(asking.chat, from, asking.pages + 1);
 +        }
 +    }
 +}
@@ -365,23 +536,69 @@ index 00000000..d2e31536
 +    const CHAT: &str = "4915700000009@s.whatsapp.net";
 +
 +    #[test]
-+    fn the_note_picks_recent_chats_and_the_message_before_its_time() {
++    fn the_note_asks_from_the_newest_message_or_leaves_the_chat_waiting() {
 +        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
 +        worker.apply_history(
 +            super::super::chat_removal_tests::history(CHAT, &[1_000, 5_000]),
 +            true,
 +        );
-+        let queue = worker.catch_up_chats(3_000);
-+        assert_eq!(queue.len(), 1);
-+        assert_eq!(queue[0].id, CHAT);
-+        assert_eq!(
-+            queue[0].known, 1_000,
-+            "the newest message from before the note"
-+        );
++        let (asked, quiet) = worker.catch_up_chats(3_000);
++        assert_eq!(asked.len(), 1);
++        assert!(quiet.is_empty());
++        let (owed, from) = &asked[0];
++        assert_eq!(owed.id, CHAT);
++        assert_eq!(owed.known, 1_000, "the newest message from before the note");
++        assert_eq!(from.id, "m5000", "asked from the newest message");
++        assert_eq!(from.timestamp, 5_000);
++        let (asked, quiet) = worker.catch_up_chats(6_000);
++        assert!(asked.is_empty());
++        assert_eq!(quiet, [CHAT], "nothing after the note's time to ask from");
++        let (asked, quiet) = worker.catch_up_chats(5_000 + RECENT + 1);
 +        assert!(
-+            worker.catch_up_chats(5_000 + RECENT + 1).is_empty(),
++            asked.is_empty() && quiet.is_empty(),
 +            "a chat quiet for a week before the note is not asked"
 +        );
++    }
++
++    #[test]
++    fn a_quiet_chats_next_message_is_asked_from() {
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        worker.apply_history(
++            super::super::chat_removal_tests::history(CHAT, &[1_000, 5_000, 7_000]),
++            true,
++        );
++        worker.catch_up.loaded = true;
++        worker.catch_up.waiting.add(6_000, [CHAT.to_owned()]);
++        let rows = worker.archive.messages(CHAT, None, 3).unwrap();
++        worker.catch_up_arrived(CHAT, &rows[1]);
++        assert!(
++            worker.catch_up.queue.is_empty(),
++            "a message from before the gap is not one after it"
++        );
++        worker.catch_up_arrived(CHAT, &rows[2]);
++        assert!(worker.catch_up.waiting.chats.is_empty());
++        let (owed, from) = worker.catch_up.queue.front().expect("queued");
++        assert_eq!(owed.id, CHAT);
++        assert_eq!(owed.known, 5_000);
++        assert_eq!(from.id, "m7000");
++        worker.catch_up_arrived(CHAT, &rows[2]);
++        assert_eq!(worker.catch_up.queue.len(), 1, "asked once");
++    }
++
++    #[test]
++    fn the_waiting_note_keeps_the_earliest_time_and_reads_back() {
++        let path =
++            std::env::temp_dir().join(format!("zapfast-missed-chats-test-{}", std::process::id()));
++        let mut waiting = Waiting::default();
++        waiting.add(500, ["a@s.whatsapp.net".to_owned()]);
++        waiting.add(300, ["b@g.us".to_owned()]);
++        waiting.add(100, Vec::new());
++        assert_eq!(waiting.since, 300, "an empty addition changes nothing");
++        waiting.write(&path);
++        assert_eq!(Waiting::read(&path), waiting);
++        waiting.chats.clear();
++        waiting.write(&path);
++        assert!(!path.exists(), "an empty note goes");
 +    }
 +
 +    #[test]
