@@ -47,10 +47,10 @@ index 556a8958..f76889da 100644
      fn group_info_is_kept() {
          let archive = Archive::in_memory().expect("opens");
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 3e5fc7dc..febccfa2 100644
+index 4940567b..84695f03 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -50,6 +50,7 @@
+@@ -49,6 +49,7 @@
  mod disappearing;
  mod download_folders;
  mod early_events;
@@ -58,7 +58,7 @@ index 3e5fc7dc..febccfa2 100644
  // Patched build: names a file manager reads.
  mod file_names;
  use early_events::WaitingReaction;
-@@ -1135,6 +1136,8 @@
+@@ -1131,6 +1132,8 @@
      worker.backfill_group_status_mentions();
      worker.backfill_interactive();
      worker.adopt_broadcast_lists();
@@ -67,7 +67,7 @@ index 3e5fc7dc..febccfa2 100644
      worker.relocate_media();
      discard_attachment_staging(&worker.dirs.media_cache_dir());
      discard_attachment_staging(&worker.dirs.sticker_cache_dir());
-@@ -6473,6 +6476,12 @@
+@@ -6460,6 +6463,12 @@
                              chat.poll_updates.len(),
                              chat.diagnostics,
                          );
@@ -80,7 +80,7 @@ index 3e5fc7dc..febccfa2 100644
                      }
                  }
                  let filed = self.apply_history(parsed, !on_demand);
-@@ -7287,6 +7296,8 @@
+@@ -7269,6 +7278,8 @@
              }
              return false;
          };
@@ -89,7 +89,7 @@ index 3e5fc7dc..febccfa2 100644
          self.older_serial += 1;
          let serial = self.older_serial;
          self.pending_older.insert(
-@@ -7302,6 +7313,11 @@
+@@ -7284,6 +7295,11 @@
          );
          let commands = self.commands.clone();
          tokio::spawn(async move {

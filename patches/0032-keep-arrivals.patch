@@ -1,0 +1,843 @@
+diff --git a/src/archive.rs b/src/archive.rs
+index f76889da..aa223daa 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -12,6 +12,8 @@
+ };
+ 
+ mod album_quotes;
++/// Patched build.
++pub mod arrivals;
+ mod broadcast_lists;
+ pub use broadcast_lists::Adopted;
+ mod calls;
+@@ -552,6 +554,8 @@
+             let _ = self
+                 .connection
+                 .execute_batch("ROLLBACK TO outer_batch; RELEASE outer_batch");
++            // Patched build: see `arrivals`.
++            arrivals::note_uncommitted();
+             return Err(error);
+         }
+         Ok(())
+diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
+new file mode 100644
+index 00000000..0f569a5c
+--- /dev/null
++++ b/src/archive/arrivals.rs
+@@ -0,0 +1,297 @@
++//! Patched build: incoming messages, kept until the archive has filed them.
++//!
++//! The WhatsApp library confirms each message to WhatsApp once it is
++//! decrypted, then hands it to the worker's queue. WhatsApp never sends a
++//! confirmed message again, so one still queued when the worker gets stuck
++//! or ZapFast quits would be gone for good. Each one is written here first,
++//! in a file of its own encrypted with the archive's key, and forgotten once
++//! the archive has committed it. The next start files whatever is left
++//! (`backend::worker::arrivals`).
++
++use std::ffi::OsString;
++use std::path::{Path, PathBuf};
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{Mutex, MutexGuard, PoisonError};
++use std::time::Duration;
++
++use anyhow::Result;
++use rusqlite::{Connection, params};
++
++/// The file, beside the archive.
++pub const FILE: &str = "arrivals.db";
++/// How many starts may try to file a kept message before it is let go, so
++/// one that cannot be filed does not trouble every start.
++const TRIES: i64 = 3;
++
++const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS arrivals (
++    seq INTEGER PRIMARY KEY,
++    chat TEXT NOT NULL,
++    sender TEXT NOT NULL,
++    id TEXT NOT NULL,
++    info TEXT NOT NULL,
++    message BLOB NOT NULL,
++    tries INTEGER NOT NULL DEFAULT 0,
++    UNIQUE (chat, sender, id)
++)";
++
++/// Batches of archive writes that failed to commit, in any account.
++static UNCOMMITTED: AtomicU64 = AtomicU64::new(0);
++
++/// Counts a batch of archive writes that rolled back.
++pub(super) fn note_uncommitted() {
++    UNCOMMITTED.fetch_add(1, Ordering::Relaxed);
++}
++
++/// How many batches of archive writes have failed to commit. Unchanged
++/// across a batch's end, it committed; another account's failure meanwhile
++/// only keeps messages a while longer.
++pub fn uncommitted() -> u64 {
++    UNCOMMITTED.load(Ordering::Relaxed)
++}
++
++/// Which message a row holds: WhatsApp's own key for it.
++#[derive(Clone, Debug, PartialEq, Eq, Hash)]
++pub struct Key {
++    pub chat: String,
++    pub sender: String,
++    pub id: String,
++}
++
++/// A kept message: its key, its envelope as JSON, and its protobuf.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Kept {
++    pub key: Key,
++    pub info: String,
++    pub message: Vec<u8>,
++}
++
++/// The kept messages of one account. Shared between the protocol's event
++/// handler, which keeps, and the worker, which forgets.
++pub struct Arrivals {
++    connection: Mutex<Connection>,
++}
++
++impl Arrivals {
++    /// Opens the file beside `archive` with the archive's key. One that no
++    /// longer opens with it (the archive was started over) is set aside, and
++    /// a new one made.
++    pub fn open(archive: &Path) -> Result<Self> {
++        let key = super::encryption::key_for(archive)?;
++        let path = archive.with_file_name(FILE);
++        match Self::open_with_key(&path, &key) {
++            Ok(arrivals) => Ok(arrivals),
++            Err(error) => {
++                log::warn!("kept arrivals would not open and are set aside: {error:#}");
++                set_aside(&path)?;
++                Self::open_with_key(&path, &key)
++            }
++        }
++    }
++
++    fn open_with_key(path: &Path, key: &[u8; 32]) -> Result<Self> {
++        Ok(Self::prepare(super::encryption::open(path, key)?)?)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn in_memory() -> Self {
++        Self::prepare(Connection::open_in_memory().expect("opens")).expect("prepares")
++    }
++
++    fn prepare(connection: Connection) -> rusqlite::Result<Self> {
++        connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
++        connection.busy_timeout(Duration::from_secs(5))?;
++        connection.execute_batch(SCHEMA)?;
++        Ok(Self {
++            connection: Mutex::new(connection),
++        })
++    }
++
++    fn connection(&self) -> MutexGuard<'_, Connection> {
++        self.connection
++            .lock()
++            .unwrap_or_else(PoisonError::into_inner)
++    }
++
++    /// Keeps `kept`, all or none. A message kept already stays as it was.
++    pub fn keep(&self, kept: &[Kept]) -> Result<()> {
++        if kept.is_empty() {
++            return Ok(());
++        }
++        let mut connection = self.connection();
++        let transaction = connection.transaction()?;
++        {
++            let mut insert = transaction.prepare_cached(
++                "INSERT OR IGNORE INTO arrivals (chat, sender, id, info, message)
++                 VALUES (?1, ?2, ?3, ?4, ?5)",
++            )?;
++            for kept in kept {
++                insert.execute(params![
++                    kept.key.chat,
++                    kept.key.sender,
++                    kept.key.id,
++                    kept.info,
++                    kept.message
++                ])?;
++            }
++        }
++        transaction.commit()?;
++        Ok(())
++    }
++
++    /// Forgets `keys`, now filed.
++    pub fn forget(&self, keys: &[Key]) -> Result<()> {
++        if keys.is_empty() {
++            return Ok(());
++        }
++        let mut connection = self.connection();
++        let transaction = connection.transaction()?;
++        {
++            let mut delete = transaction.prepare_cached(
++                "DELETE FROM arrivals WHERE chat = ?1 AND sender = ?2 AND id = ?3",
++            )?;
++            for key in keys {
++                delete.execute(params![key.chat, key.sender, key.id])?;
++            }
++        }
++        transaction.commit()?;
++        Ok(())
++    }
++
++    /// Forgets every kept message: the account they came to has gone.
++    pub fn forget_all(&self) -> Result<usize> {
++        Ok(self.connection().execute("DELETE FROM arrivals", [])?)
++    }
++
++    /// What earlier runs left unfiled, oldest first, each counted as tried
++    /// once more, and how many were let go after `TRIES` tries.
++    pub fn leftovers(&self) -> Result<(Vec<Kept>, usize)> {
++        let mut connection = self.connection();
++        let transaction = connection.transaction()?;
++        let dropped = transaction.execute("DELETE FROM arrivals WHERE tries >= ?1", [TRIES])?;
++        transaction.execute("UPDATE arrivals SET tries = tries + 1", [])?;
++        let kept = transaction
++            .prepare("SELECT chat, sender, id, info, message FROM arrivals ORDER BY seq")?
++            .query_map([], |row| {
++                Ok(Kept {
++                    key: Key {
++                        chat: row.get(0)?,
++                        sender: row.get(1)?,
++                        id: row.get(2)?,
++                    },
++                    info: row.get(3)?,
++                    message: row.get(4)?,
++                })
++            })?
++            .collect::<rusqlite::Result<Vec<_>>>()?;
++        transaction.commit()?;
++        Ok((kept, dropped))
++    }
++
++    #[cfg(test)]
++    pub(crate) fn count(&self) -> usize {
++        self.connection()
++            .query_row("SELECT COUNT(*) FROM arrivals", [], |row| {
++                row.get::<_, i64>(0)
++            })
++            .expect("counts") as usize
++    }
++}
++
++/// Moves an unreadable file and its side files aside, under a name that
++/// says so, rather than deleting what may still be someone's messages.
++fn set_aside(path: &Path) -> Result<()> {
++    let stamp = crate::util::now();
++    for side in ["", "-wal", "-shm"] {
++        let from = with_suffix(path, side);
++        if from.try_exists()? {
++            std::fs::rename(
++                &from,
++                with_suffix(path, &format!(".unreadable-{stamp}{side}")),
++            )?;
++        }
++    }
++    Ok(())
++}
++
++fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
++    let mut name = OsString::from(path.as_os_str());
++    name.push(suffix);
++    PathBuf::from(name)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn kept(chat: &str, id: &str) -> Kept {
++        Kept {
++            key: Key {
++                chat: chat.into(),
++                sender: "1@s.whatsapp.net".into(),
++                id: id.into(),
++            },
++            info: format!("{{\"id\":\"{id}\"}}"),
++            message: id.as_bytes().to_vec(),
++        }
++    }
++
++    #[test]
++    fn kept_messages_stay_until_forgotten() {
++        let arrivals = Arrivals::in_memory();
++        arrivals
++            .keep(&[
++                kept("a@g.us", "1"),
++                kept("a@g.us", "2"),
++                kept("b@g.us", "1"),
++            ])
++            .unwrap();
++        // A second delivery of a message already kept changes nothing.
++        let mut again = kept("a@g.us", "1");
++        again.message = b"other".to_vec();
++        arrivals.keep(&[again]).unwrap();
++        assert_eq!(arrivals.count(), 3);
++        arrivals
++            .forget(&[kept("a@g.us", "1").key, kept("c@g.us", "9").key])
++            .unwrap();
++        let (left, dropped) = arrivals.leftovers().unwrap();
++        assert_eq!(dropped, 0);
++        assert_eq!(left, [kept("a@g.us", "2"), kept("b@g.us", "1")]);
++        assert_eq!(arrivals.forget_all().unwrap(), 2);
++        assert_eq!(arrivals.count(), 0);
++    }
++
++    #[test]
++    fn a_message_that_never_files_is_let_go() {
++        let arrivals = Arrivals::in_memory();
++        arrivals.keep(&[kept("a@g.us", "1")]).unwrap();
++        for _ in 0..TRIES {
++            let (left, dropped) = arrivals.leftovers().unwrap();
++            assert_eq!((left.len(), dropped), (1, 0));
++        }
++        let (left, dropped) = arrivals.leftovers().unwrap();
++        assert_eq!((left.len(), dropped), (0, 1));
++    }
++
++    #[test]
++    fn the_file_is_encrypted_and_reopens() {
++        let dir = tempfile::tempdir().unwrap();
++        let path = dir.path().join(FILE);
++        let key = [7; 32];
++        Arrivals::open_with_key(&path, &key)
++            .unwrap()
++            .keep(&[kept("a@g.us", "secret-id")])
++            .unwrap();
++        let reopened = Arrivals::open_with_key(&path, &key).unwrap();
++        assert_eq!(
++            reopened.leftovers().unwrap().0,
++            [kept("a@g.us", "secret-id")]
++        );
++        drop(reopened);
++        let header = std::fs::read(&path).unwrap();
++        assert!(!header.starts_with(b"SQLite format 3"));
++        assert!(Arrivals::open_with_key(&path, &[8; 32]).is_err());
++        set_aside(&path).unwrap();
++        assert!(!path.exists());
++        assert_eq!(Arrivals::open_with_key(&path, &[8; 32]).unwrap().count(), 0);
++    }
++}
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 84695f03..132b5668 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -39,4 +39,5 @@
+ use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
+ 
+ mod archive_chats;
++mod arrivals;
+ mod blocking;
+@@ -921,6 +922,20 @@
+             }
+         }
+     };
++    // Patched build: incoming messages are kept until filed. See `arrivals`.
++    let kept = {
++        let path = dirs.archive_db();
++        match tokio::task::spawn_blocking(move || crate::archive::arrivals::Arrivals::open(&path))
++            .await
++        {
++            Ok(Ok(store)) => Some(store),
++            Ok(Err(error)) => {
++                log::warn!("incoming messages are not kept until filed: {error:#}");
++                None
++            }
++            Err(_) => None,
++        }
++    };
+     // No send runs yet, so one still noted was cut off when ZapFast last quit.
+     match archive.fail_cut_off_sends() {
+         Ok(0) => {}
+@@ -1113,9 +1128,12 @@
+         early: Default::default(),
+         link_watch: Default::default(),
+         heartbeat,
++        arrivals: Default::default(),
+         forward_queue: None,
+     };
+     worker.load_state();
++    // Patched build: see `arrivals`.
++    worker.load_arrivals(kept);
+     crate::kept_revokes::load(&worker.archive);
+     crate::group_mentions::load(&worker.archive);
+     crate::kept_edits::load(&worker.archive);
+@@ -1262,6 +1280,8 @@
+                 worker.pump_poll_votes();
+                 worker.pump_poll_history();
+                 worker.pump_prefetch();
++                // Patched build: what an earlier run left unfiled.
++                worker.file_leftover_arrivals();
+                 worker.expire_timer_acks();
+                 worker.prune_waiting_receipts();
+                 worker.reconcile_call().await;
+@@ -1298,7 +1318,9 @@
+             };
+             self.runtime_event(event).await;
+         }
+-        self.close_batch(batched);
++        let committed = self.close_batch_committed(batched);
++        // Patched build: what was filed need not be kept any more.
++        self.arrivals_committed(committed);
+     }
+ 
+     /// Handles one event from the protocol runtime.
+@@ -1312,6 +1334,10 @@
+             .into(),
+             _ => std::borrow::Cow::Borrowed("handling a runtime event"),
+         });
++        // Patched build: noted to forget once committed.
++        if let RuntimeEvent::WhatsApp { event, .. } = &event {
++            self.arrivals_handled(event);
++        }
+         match event {
+             RuntimeEvent::WhatsApp { session, event } => {
+                 self.whatsapp_event(session, event).await;
+@@ -1461,6 +1487,8 @@
+ 
+ struct UiEvents {
+     sender: mpsc::UnboundedSender<RuntimeEvent>,
++    /// Patched build: where incoming messages are kept until filed.
++    arrivals: Option<Arc<crate::archive::arrivals::Arrivals>>,
+     generation: u64,
+     /// The account session this connection belongs to: its events reach the
+     /// worker only while that session is still the worker's.
+@@ -1469,6 +1497,10 @@
+ 
+ impl wa_events::EventHandler for UiEvents {
+     fn handle_event(&self, event: Arc<wa_events::Event>) {
++        // Patched build: kept before the queue holds it.
++        if let Some(store) = &self.arrivals {
++            arrivals::keep(store, &event);
++        }
+         let event = if matches!(
+             event.as_ref(),
+             wa_events::Event::DeleteMessageForMeUpdate(_)
+@@ -1604,6 +1636,8 @@
+     early: early_events::EarlyEvents,
+     /// Notices a link that stays open after a sleep but carries nothing.
+     link_watch: link_watch::LinkWatch,
++    /// Patched build: incoming messages kept until filed.
++    arrivals: arrivals::State,
+     /// Patched build: tells the stall guard the loop came round, and what
+     /// it handles. See `crate::stall_guard`.
+     heartbeat: crate::stall_guard::Heartbeat,
+@@ -3298,6 +3332,7 @@
+             )
+             .with_event_handler(UiEvents {
+                 sender,
++                arrivals: self.arrivals.store(),
+                 generation: self.privacy_generation,
+                 session: self.account_session,
+             })
+@@ -4861,6 +4896,8 @@
+         if let Err(error) = self.archive.clear() {
+             log::warn!("could not clear the archive: {error}");
+         }
++        // Patched build: see `arrivals`.
++        self.forget_all_arrivals();
+         self.lid_to_pn.clear();
+         self.contacts.clear();
+         self.group_info_requested.clear();
+@@ -21096,6 +21133,7 @@
+             early: Default::default(),
+             link_watch: Default::default(),
+             heartbeat: Default::default(),
++            arrivals: Default::default(),
+             forward_queue: None,
+         };
+         worker.archive.set_meta("me_pn", ME).unwrap();
+@@ -26923,6 +26961,7 @@
+         let (sender, mut inbox) = mpsc::unbounded_channel();
+         let old = UiEvents {
+             sender: sender.clone(),
++            arrivals: None,
+             generation: 0,
+             session: worker.account_session,
+         };
+@@ -26955,6 +26994,7 @@
+         assert_eq!(stored(&worker, CHAT), ["m100", "m200"]);
+         let current = UiEvents {
+             sender,
++            arrivals: None,
+             generation: 1,
+             session: worker.account_session,
+         };
+diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
+new file mode 100644
+index 00000000..1ae24282
+--- /dev/null
++++ b/src/backend/worker/arrivals.rs
+@@ -0,0 +1,367 @@
++//! Patched build: keeps each incoming message until it is filed, and files
++//! what an earlier run left. See `archive::arrivals`.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use serde::{Deserialize, Serialize};
++use whatsapp_rust::prelude::{Jid, wa};
++use whatsapp_rust::types::events as wa_events;
++use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
++use whatsapp_rust::waproto::buffa::Message as _;
++
++use super::{LinkStatus, Worker};
++use crate::archive::arrivals::{Arrivals, Kept, Key};
++
++/// How long what an earlier run left waits for the link before it is filed
++/// anyway: filed before it, attachments cannot download.
++const LINK_WAIT: Duration = Duration::from_secs(30);
++
++#[derive(Default)]
++pub(super) struct State {
++    store: Option<Arc<Arrivals>>,
++    /// Messages handled since the archive last committed.
++    handled: Vec<Key>,
++    /// What an earlier run left, and when it was read.
++    leftovers: Vec<Kept>,
++    loaded: Option<Instant>,
++}
++
++impl State {
++    /// The store, for the protocol's event handler.
++    pub(super) fn store(&self) -> Option<Arc<Arrivals>> {
++        self.store.clone()
++    }
++}
++
++/// What filing reads from a message's envelope.
++#[derive(Debug, PartialEq, Serialize, Deserialize)]
++struct Envelope {
++    chat: Jid,
++    sender: Jid,
++    #[serde(default)]
++    from_me: bool,
++    #[serde(default)]
++    group: bool,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    addressing_mode: Option<AddressingMode>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    sender_alt: Option<Jid>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    recipient_alt: Option<Jid>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    broadcast_list_owner: Option<Jid>,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    recipient: Option<Jid>,
++    id: String,
++    timestamp: i64,
++    #[serde(default)]
++    push_name: String,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    media_type: Option<EncMediaType>,
++    /// The phone sent it again on request (`unavailable_request_id`).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    resent: Option<String>,
++}
++
++impl Envelope {
++    fn of(info: &MessageInfo) -> Self {
++        let source = &info.source;
++        Self {
++            chat: source.chat.clone(),
++            sender: source.sender.clone(),
++            from_me: source.is_from_me,
++            group: source.is_group,
++            addressing_mode: source.addressing_mode,
++            sender_alt: source.sender_alt.clone(),
++            recipient_alt: source.recipient_alt.clone(),
++            broadcast_list_owner: source.broadcast_list_owner.clone(),
++            recipient: source.recipient.clone(),
++            id: info.id.to_string(),
++            timestamp: info.timestamp.timestamp(),
++            push_name: info.push_name.to_string(),
++            media_type: info.media_type.clone(),
++            resent: info.unavailable_request_id.clone(),
++        }
++    }
++
++    fn info(self) -> MessageInfo {
++        MessageInfo {
++            source: MessageSource {
++                chat: self.chat,
++                sender: self.sender,
++                is_from_me: self.from_me,
++                is_group: self.group,
++                addressing_mode: self.addressing_mode,
++                sender_alt: self.sender_alt,
++                recipient_alt: self.recipient_alt,
++                broadcast_list_owner: self.broadcast_list_owner,
++                recipient: self.recipient,
++            },
++            id: self.id.as_str().into(),
++            timestamp: whatsapp_rust::wacore::time::from_secs(self.timestamp).unwrap_or_default(),
++            push_name: self.push_name.as_str().into(),
++            media_type: self.media_type,
++            unavailable_request_id: self.resent,
++            // Filed late, as an offline delivery is: the phone may hold
++            // votes for it already, so it sets no empty poll baseline.
++            is_offline: true,
++            ..Default::default()
++        }
++    }
++}
++
++fn key_of(info: &MessageInfo) -> Key {
++    Key {
++        chat: info.source.chat.to_string(),
++        sender: info.source.sender.to_string(),
++        id: info.id.to_string(),
++    }
++}
++
++/// Keeps the messages `event` brings before the worker's queue holds them.
++/// Called by the protocol's event handler, outside the worker.
++pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
++    let wa_events::Event::Messages(batch) = event else {
++        return;
++    };
++    let kept: Vec<Kept> = batch
++        .messages
++        .iter()
++        .filter_map(|inbound| {
++            Some(Kept {
++                key: key_of(&inbound.info),
++                info: serde_json::to_string(&Envelope::of(&inbound.info)).ok()?,
++                message: inbound.message.encode_to_vec(),
++            })
++        })
++        .collect();
++    if let Err(error) = store.keep(&kept) {
++        log::warn!("could not keep {} arriving messages: {error:#}", kept.len());
++    }
++}
++
++impl Worker {
++    /// Takes the account's kept messages, and reads what an earlier run left
++    /// unfiled. Called before the link starts.
++    pub(super) fn load_arrivals(&mut self, store: Option<Arrivals>) {
++        let Some(store) = store else {
++            return;
++        };
++        match store.leftovers() {
++            Ok((leftovers, dropped)) => {
++                if dropped > 0 {
++                    log::warn!("let go of {dropped} kept messages that would not file");
++                }
++                if !leftovers.is_empty() {
++                    log::info!(
++                        "{} messages an earlier run left unfiled are filed once linked",
++                        leftovers.len()
++                    );
++                }
++                self.arrivals.leftovers = leftovers;
++                self.arrivals.loaded = Some(Instant::now());
++            }
++            Err(error) => log::warn!("could not read kept messages: {error:#}"),
++        }
++        self.arrivals.store = Some(Arc::new(store));
++    }
++
++    /// Ends a batch of archive writes, saying whether it committed.
++    pub(super) fn close_batch_committed(&self, batched: bool) -> bool {
++        let failed = crate::archive::arrivals::uncommitted();
++        self.close_batch(batched);
++        crate::archive::arrivals::uncommitted() == failed
++    }
++
++    /// Notes the messages a runtime event brought, to forget once the
++    /// archive has committed what handling them wrote.
++    pub(super) fn arrivals_handled(&mut self, event: &wa_events::Event) {
++        if self.arrivals.store.is_none() {
++            return;
++        }
++        if let wa_events::Event::Messages(batch) = event {
++            self.arrivals
++                .handled
++                .extend(batch.messages.iter().map(|inbound| key_of(&inbound.info)));
++        }
++    }
++
++    /// The archive committed what the handled messages wrote, or could not,
++    /// when they stay kept for the next start.
++    pub(super) fn arrivals_committed(&mut self, committed: bool) {
++        let handled = std::mem::take(&mut self.arrivals.handled);
++        if committed {
++            self.forget_arrivals(&handled);
++        }
++    }
++
++    fn forget_arrivals(&self, keys: &[Key]) {
++        if let Some(store) = &self.arrivals.store
++            && let Err(error) = store.forget(keys)
++        {
++            log::warn!("could not forget {} filed messages: {error:#}", keys.len());
++        }
++    }
++
++    /// Forgets every kept message: the account is gone.
++    pub(super) fn forget_all_arrivals(&mut self) {
++        self.arrivals.handled.clear();
++        self.arrivals.leftovers.clear();
++        if let Some(store) = &self.arrivals.store
++            && let Err(error) = store.forget_all()
++        {
++            log::warn!("could not forget kept messages: {error:#}");
++        }
++    }
++
++    /// Files what an earlier run left once linked, or after `LINK_WAIT`.
++    pub(super) fn file_leftover_arrivals(&mut self) {
++        if self.arrivals.leftovers.is_empty()
++            || !(matches!(self.status, LinkStatus::Connected)
++                || self
++                    .arrivals
++                    .loaded
++                    .is_some_and(|loaded| loaded.elapsed() >= LINK_WAIT))
++        {
++            return;
++        }
++        let leftovers = std::mem::take(&mut self.arrivals.leftovers);
++        let mut keys = Vec::with_capacity(leftovers.len());
++        let mut unreadable = 0;
++        let batched = self.open_batch();
++        for kept in leftovers {
++            let message = wa::Message::decode_from_slice(&kept.message);
++            let envelope = serde_json::from_str::<Envelope>(&kept.info);
++            match (message, envelope) {
++                (Ok(message), Ok(envelope)) => {
++                    self.ingest(&Arc::new(message), &envelope.info());
++                }
++                _ => unreadable += 1,
++            }
++            keys.push(kept.key);
++        }
++        if self.close_batch_committed(batched) {
++            self.forget_arrivals(&keys);
++            log::info!(
++                "filed {} messages an earlier run left ({unreadable} unreadable)",
++                keys.len() - unreadable
++            );
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::receipt_tests::worker;
++    use super::*;
++    use crate::model::Content;
++    use whatsapp_rust::prelude::MessageBuilderExt;
++
++    const PEER: &str = "12025550111@s.whatsapp.net";
++
++    fn inbound(id: &str, text: &str, at: i64) -> wa_events::InboundMessage {
++        wa_events::InboundMessage::builder()
++            .message(Arc::new(wa::Message::text(text)))
++            .info(Arc::new(MessageInfo {
++                id: id.into(),
++                source: MessageSource {
++                    chat: PEER.parse().unwrap(),
++                    sender: PEER.parse().unwrap(),
++                    sender_alt: Some("123456789@lid".parse().unwrap()),
++                    ..Default::default()
++                },
++                timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
++                push_name: "Peer".into(),
++                media_type: Some(EncMediaType::Image),
++                ..Default::default()
++            }))
++            .build()
++    }
++
++    fn messages(inbound: Vec<wa_events::InboundMessage>) -> wa_events::Event {
++        wa_events::Event::Messages(
++            wa_events::MessageBatch::builder()
++                .messages(inbound.into())
++                .origin(wa_events::BatchOrigin::Live)
++                .build(),
++        )
++    }
++
++    #[test]
++    fn an_envelope_keeps_what_filing_reads() {
++        let inbound = inbound("A1", "hello", 1_000);
++        let envelope = Envelope::of(&inbound.info);
++        let json = serde_json::to_string(&envelope).unwrap();
++        let back = serde_json::from_str::<Envelope>(&json).unwrap();
++        assert_eq!(back, envelope);
++        let info = back.info();
++        assert_eq!(info.source.chat, inbound.info.source.chat);
++        assert_eq!(info.source.sender_alt, inbound.info.source.sender_alt);
++        assert_eq!(info.id, inbound.info.id);
++        assert_eq!(info.timestamp, inbound.info.timestamp);
++        assert_eq!(info.push_name, inbound.info.push_name);
++        assert_eq!(info.media_type, inbound.info.media_type);
++        assert!(info.is_offline);
++        assert!(!json.contains("hello"), "the envelope holds no content");
++    }
++
++    #[tokio::test]
++    async fn a_message_stays_kept_until_its_batch_commits() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let store = Arrivals::in_memory();
++        worker.load_arrivals(Some(store));
++        let store = worker.arrivals.store().unwrap();
++        let event = messages(vec![
++            inbound("A1", "one", 1_000),
++            inbound("A2", "two", 1_001),
++        ]);
++        keep(&store, &event);
++        assert_eq!(store.count(), 2);
++        worker.arrivals_handled(&event);
++        // A batch that did not commit leaves them for the next start.
++        worker.arrivals_committed(false);
++        assert_eq!(store.count(), 2);
++        worker.arrivals_handled(&event);
++        worker.arrivals_committed(true);
++        assert_eq!(store.count(), 0);
++    }
++
++    #[tokio::test]
++    async fn what_an_earlier_run_left_is_filed_once_linked() {
++        let store = Arrivals::in_memory();
++        keep(
++            &store,
++            &messages(vec![
++                inbound("A1", "one", 1_000),
++                inbound("A2", "two", 1_001),
++            ]),
++        );
++        let (mut worker, _events, _inbox, _wa) = worker();
++        worker.load_arrivals(Some(store));
++        let store = worker.arrivals.store().unwrap();
++        worker.status = LinkStatus::Connecting;
++        worker.file_leftover_arrivals();
++        assert_eq!(store.count(), 2, "waits for the link");
++        worker.status = LinkStatus::Connected;
++        worker.file_leftover_arrivals();
++        assert_eq!(store.count(), 0);
++        for (id, text) in [("A1", "one"), ("A2", "two")] {
++            let filed = worker.archive.message(PEER, id).unwrap().unwrap();
++            assert!(
++                matches!(&filed.content, Content::Text { text: body, .. } if body == text),
++                "{id}"
++            );
++        }
++    }
++
++    #[tokio::test]
++    async fn leaving_the_account_forgets_what_was_kept() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        worker.load_arrivals(Some(Arrivals::in_memory()));
++        let store = worker.arrivals.store().unwrap();
++        keep(&store, &messages(vec![inbound("A1", "one", 1_000)]));
++        worker.forget_all_arrivals();
++        assert_eq!(store.count(), 0);
++    }
++}

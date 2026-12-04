@@ -1,51 +1,24 @@
-diff --git a/src/app.rs b/src/app.rs
-index 063436c0..36aa6c21 100644
---- a/src/app.rs
-+++ b/src/app.rs
-@@ -12189,7 +12189,11 @@
-         }
-         let deadline = Instant::now() + QUIT_WAIT;
-         for account in &mut self.accounts {
--            account.backend.wait_for_shutdown(deadline);
-+            // Patched build: a worker still busy loses what it had queued
-+            // with the process; the next start asks the phone for it.
-+            if !account.backend.wait_for_shutdown(deadline) {
-+                crate::stall_guard::note_lost(&account.dirs.state);
-+            }
-         }
-         self.files.flush(fastframe_file::FLUSH_TIMEOUT);
-     }
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 1d1397e0..3e5fc7dc 100644
+index 1d1397e0..4940567b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -43,5 +43,6 @@
- mod bot_replies;
- mod calls;
-+mod catch_up;
- mod channel_pictures;
- mod chat_export;
- mod contact_names;
-@@ -991,4 +992,9 @@
+@@ -991,4 +991,7 @@
              && archive
                  .set_meta(star_recovery::STARS_RECOVERED, "complete")
                  .is_ok());
 +    // Patched build: a watcher outside the runtime notices a stuck loop.
-+    let heartbeat = crate::stall_guard::Heartbeat::watched(
-+        crate::stall_guard::marker(&dirs.state),
-+        waker.clone(),
-+    );
++    let heartbeat = crate::stall_guard::Heartbeat::watched(waker.clone());
++    crate::stall_guard::forget_old_notes(&dirs.state);
      let mut worker = Worker {
-@@ -1108,6 +1114,8 @@
+@@ -1108,6 +1111,7 @@
          receipts_pruned: Instant::now(),
          early: Default::default(),
          link_watch: Default::default(),
 +        heartbeat,
-+        catch_up: Default::default(),
          forward_queue: None,
      };
      worker.load_state();
-@@ -1138,6 +1146,8 @@
+@@ -1138,6 +1142,8 @@
      let mut wa_events = wa_events;
      let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
      'commands: loop {
@@ -54,7 +27,7 @@ index 1d1397e0..3e5fc7dc 100644
          let deadline = worker.sync_deadline;
          // Cloned before the select so its branches never borrow the worker: a live call is the only
          // thing that gives either of these a receiver.
-@@ -1219,6 +1229,7 @@
+@@ -1219,6 +1225,7 @@
                  worker.emit_chats();
              }
              _ = tick.tick() => {
@@ -62,16 +35,7 @@ index 1d1397e0..3e5fc7dc 100644
                  worker.watch_link();
                  // Patched build: send the scheduled messages that came due.
                  if matches!(worker.status, LinkStatus::Connected) {
-@@ -1252,6 +1263,8 @@
-                 worker.pump_poll_votes();
-                 worker.pump_poll_history();
-                 worker.pump_prefetch();
-+                // Patched build: ask the phone for messages that went missing.
-+                worker.pump_catch_up();
-                 worker.expire_timer_acks();
-                 worker.prune_waiting_receipts();
-                 worker.reconcile_call().await;
-@@ -1293,6 +1306,15 @@
+@@ -1293,6 +1300,15 @@
  
      /// Handles one event from the protocol runtime.
      async fn runtime_event(&mut self, event: RuntimeEvent) {
@@ -87,43 +51,17 @@ index 1d1397e0..3e5fc7dc 100644
          match event {
              RuntimeEvent::WhatsApp { session, event } => {
                  self.whatsapp_event(session, event).await;
-@@ -1585,6 +1607,11 @@
+@@ -1585,6 +1601,9 @@
      early: early_events::EarlyEvents,
      /// Notices a link that stays open after a sleep but carries nothing.
      link_watch: link_watch::LinkWatch,
 +    /// Patched build: tells the stall guard the loop came round, and what
 +    /// it handles. See `crate::stall_guard`.
 +    heartbeat: crate::stall_guard::Heartbeat,
-+    /// Patched build: asks the phone for messages that went missing.
-+    catch_up: catch_up::State,
      /// Serial background phone-history prefetch.
      prefetch: prefetch::State,
      chat_export: chat_export::State,
-@@ -6220,6 +6247,11 @@
-         if poll_baseline && let Err(error) = self.archive.mark_poll_history(&chat, &message.id) {
-             log::warn!("could not store a live poll baseline: {error}");
-         }
-+        // Patched build: a quiet chat's next message is the one to ask the
-+        // phone from for what went missing before it.
-+        if is_new && !sending {
-+            self.catch_up_arrived(&chat, &message);
-+        }
-         // History is filed elsewhere, so this is a live message, ours or
-         // theirs. A duplicate delivery or one older than the archiving does
-         // not bring the chat back.
-@@ -7001,6 +7033,11 @@
-                     let Some(request) = self.pending_older.remove(&chat) else {
-                         continue;
-                     };
-+                    // Patched build: a catch-up page shows what it brought.
-+                    if request.background && self.catch_up.owns(&chat, request.serial) {
-+                        self.caught_up(chat);
-+                        continue;
-+                    }
-                     if request.background {
-                         // A background page fills the archive without moving
-                         // the view. The app only learns that the archive holds
-@@ -7418,6 +7455,11 @@
+@@ -7418,6 +7437,11 @@
  
      /// Applies a UI or task command after checking current send permissions.
      async fn handle_command(&mut self, command: Command) {
@@ -135,528 +73,14 @@ index 1d1397e0..3e5fc7dc 100644
          let destination = match &command {
              Command::SendText { chat, .. }
              | Command::ReplyInteractive { chat, .. }
-@@ -21055,6 +21097,8 @@
+@@ -21055,6 +21079,7 @@
              receipts_pruned: Instant::now(),
              early: Default::default(),
              link_watch: Default::default(),
 +            heartbeat: Default::default(),
-+            catch_up: Default::default(),
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-diff --git a/src/backend/worker/catch_up.rs b/src/backend/worker/catch_up.rs
-new file mode 100644
-index 00000000..2249ef06
---- /dev/null
-+++ b/src/backend/worker/catch_up.rs
-@@ -0,0 +1,507 @@
-+//! Patched build: asks the phone again for messages that went missing.
-+//!
-+//! A worker that got stuck, or was still busy when ZapFast quit, loses what
-+//! the WhatsApp library had queued for it, and WhatsApp counts those
-+//! messages as delivered, so it never sends them again (`crate::stall_guard`
-+//! leaves a note when that happens). The phone still has them, and sends a
-+//! chat's messages from before one it holds. Once connected, this asks it,
-+//! one chat at a time, for the page before the newest message of each chat
-+//! that was active in the week before the note's time, and a page further
-+//! back while every message a page brings is new. A chat with nothing newer
-+//! than the note's time has no message after the gap to ask from: it waits,
-+//! in a note of its own, for its next message, and is asked from that one.
-+//! What comes is filed like any phone history and shown in its place.
-+
-+use std::collections::BTreeSet;
-+use std::path::{Path, PathBuf};
-+
-+use super::*;
-+
-+/// Chats asked at most, the most recently active first.
-+const MOST_CHATS: usize = 40;
-+/// How long before the note's time a chat's last activity may be.
-+const RECENT: i64 = 7 * 24 * 60 * 60;
-+/// How long a quiet chat waits for its next message before it is given up.
-+const WAIT_AT_MOST: i64 = 30 * 24 * 60 * 60;
-+/// Pages asked per chat at most.
-+const MOST_PAGES: u32 = 4;
-+/// Rest between one chat's answer and the next request, so the phone is not
-+/// rushed.
-+const PACE: Duration = Duration::from_secs(5);
-+/// Newest rows looked through for a message the phone knows to ask from.
-+const LOOK_BACK: usize = 20;
-+/// The note of quiet chats waiting for their next message.
-+const WAITING_NOTE: &str = "missed-chats";
-+
-+#[derive(Default)]
-+pub(super) struct State {
-+    /// The notes were read in this session.
-+    loaded: bool,
-+    /// The chats to ask, each from a message it holds.
-+    queue: VecDeque<(Owed, Anchor)>,
-+    asking: Option<Asking>,
-+    due: Option<Instant>,
-+    /// The queue holds the sweep the missed-messages note asked for.
-+    sweeping: bool,
-+    /// The sweep sent a request.
-+    swept: bool,
-+    /// The phone answered at least one page.
-+    answered: bool,
-+    /// Quiet chats waiting for their next message.
-+    waiting: Waiting,
-+}
-+
-+/// A chat to ask, with the time of its newest message from before the
-+/// note's time: a message after it may be one that went missing.
-+struct Owed {
-+    id: ChatId,
-+    known: i64,
-+}
-+
-+/// The message a request asks for the page before.
-+#[derive(Debug, PartialEq)]
-+struct Anchor {
-+    id: String,
-+    from_me: bool,
-+    timestamp: i64,
-+}
-+
-+impl Anchor {
-+    fn of(message: &Message) -> Self {
-+        Self {
-+            id: message.id.clone(),
-+            from_me: message.from_me,
-+            timestamp: message.timestamp,
-+        }
-+    }
-+
-+    /// Whether the phone holds `message`: rows ZapFast made itself, and our
-+    /// own messages still on their way, are not the phone's.
-+    fn usable(message: &Message) -> bool {
-+        !message.id.starts_with("zapfast-")
-+            && !(message.from_me && message.status == Delivery::Pending)
-+    }
-+}
-+
-+struct Asking {
-+    chat: Owed,
-+    serial: u64,
-+    pages: u32,
-+}
-+
-+/// Quiet chats waiting for their next message, and the time from which
-+/// their messages may be missing.
-+#[derive(Default, Debug, PartialEq)]
-+struct Waiting {
-+    since: i64,
-+    chats: BTreeSet<ChatId>,
-+}
-+
-+impl Waiting {
-+    fn read(path: &Path) -> Self {
-+        let Ok(text) = std::fs::read_to_string(path) else {
-+            return Self::default();
-+        };
-+        let mut lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
-+        let Some(since) = lines.next().and_then(|line| line.parse().ok()) else {
-+            return Self::default();
-+        };
-+        Self {
-+            since,
-+            chats: lines.map(str::to_owned).collect(),
-+        }
-+    }
-+
-+    fn write(&self, path: &Path) {
-+        if self.chats.is_empty() {
-+            crate::stall_guard::clear(path);
-+            return;
-+        }
-+        let mut text = format!("{}\n", self.since);
-+        for chat in &self.chats {
-+            text.push_str(chat);
-+            text.push('\n');
-+        }
-+        if let Err(error) = std::fs::write(path, text) {
-+            log::warn!("could not note the chats waiting for a message: {error}");
-+        }
-+    }
-+
-+    fn add(&mut self, since: i64, chats: impl IntoIterator<Item = ChatId>) {
-+        let before = self.chats.len();
-+        self.chats.extend(chats);
-+        if self.chats.len() > before {
-+            self.since = if before == 0 {
-+                since
-+            } else {
-+                self.since.min(since)
-+            };
-+        }
-+    }
-+}
-+
-+impl State {
-+    /// Whether the history request `serial` for `chat` is a catch-up page.
-+    pub(super) fn owns(&self, chat: &str, serial: u64) -> bool {
-+        self.asking
-+            .as_ref()
-+            .is_some_and(|asking| asking.chat.id == chat && asking.serial == serial)
-+    }
-+}
-+
-+impl Worker {
-+    fn catch_up_note(&self) -> PathBuf {
-+        crate::stall_guard::marker(&self.dirs.state)
-+    }
-+
-+    fn waiting_note(&self) -> PathBuf {
-+        self.dirs.state.join(WAITING_NOTE)
-+    }
-+
-+    /// Reads the notes once: the sweep the missed-messages note asks for
-+    /// goes in the queue, and its quiet chats join those already waiting.
-+    fn load_catch_up(&mut self) {
-+        if std::mem::replace(&mut self.catch_up.loaded, true) {
-+            return;
-+        }
-+        let path = self.waiting_note();
-+        let mut waiting = Waiting::read(&path);
-+        if !waiting.chats.is_empty() && waiting.since < crate::util::now() - WAIT_AT_MOST {
-+            log::info!("quiet chats waited a month for a message; no longer waiting");
-+            waiting = Waiting::default();
-+        }
-+        if let Some(since) = crate::stall_guard::missed_since(&self.catch_up_note()) {
-+            let (asked, quiet) = self.catch_up_chats(since);
-+            log::info!(
-+                "messages may have gone missing; asking the phone about {} recent chats, {} quiet ones wait for their next message",
-+                asked.len(),
-+                quiet.len()
-+            );
-+            self.catch_up.queue.extend(asked);
-+            self.catch_up.sweeping = true;
-+            waiting.add(since, quiet);
-+        }
-+        waiting.write(&path);
-+        self.catch_up.waiting = waiting;
-+    }
-+
-+    /// Asks for the next chat in the queue when the link is up and no other
-+    /// history request is out. Runs on the five-second tick.
-+    pub(super) fn pump_catch_up(&mut self) {
-+        self.load_catch_up();
-+        if !matches!(self.status, LinkStatus::Connected) || self.client.is_none() {
-+            return;
-+        }
-+        let now = Instant::now();
-+        // A request the reader took over, or that timed out or failed, has
-+        // left the queue of requests: its turn is over.
-+        if let Some(asking) = &self.catch_up.asking
-+            && !self
-+                .pending_older
-+                .get(&asking.chat.id)
-+                .is_some_and(|request| request.serial == asking.serial && request.background)
-+        {
-+            self.catch_up.asking = None;
-+            self.catch_up.due = Some(now + PACE);
-+        }
-+        if self.catch_up.asking.is_some()
-+            || self.catch_up.due.is_some_and(|due| now < due)
-+            || !self.pending_older.is_empty()
-+            || self.poll_history.in_flight()
-+        {
-+            return;
-+        }
-+        let Some((chat, from)) = self.catch_up.queue.pop_front() else {
-+            self.end_sweep();
-+            return;
-+        };
-+        self.catch_up.swept |= self.catch_up.sweeping;
-+        self.ask_catch_up(chat, from, 1);
-+    }
-+
-+    /// Clears the missed-messages note once its sweep is through, unless
-+    /// the phone answered none of it (offline, say): the next start asks
-+    /// again. The quiet chats keep waiting in their own note.
-+    fn end_sweep(&mut self) {
-+        if !std::mem::take(&mut self.catch_up.sweeping) {
-+            return;
-+        }
-+        if self.catch_up.answered || !self.catch_up.swept {
-+            log::info!("caught up with the phone");
-+            crate::stall_guard::clear(&self.catch_up_note());
-+        } else {
-+            log::warn!("the phone answered no catch-up request; asking again at the next start");
-+        }
-+    }
-+
-+    /// The chats to ask after messages may have gone missing from `since`,
-+    /// each from its newest message, and the quiet ones with nothing newer
-+    /// than `since` to ask from.
-+    fn catch_up_chats(&self, since: i64) -> (Vec<(Owed, Anchor)>, Vec<ChatId>) {
-+        let chats = self.archive.chats().unwrap_or_default();
-+        let mut asked = Vec::new();
-+        let mut quiet = Vec::new();
-+        for chat in chats
-+            .into_iter()
-+            .filter(|chat| {
-+                crate::model::ChatKind::from_id(&chat.id) != crate::model::ChatKind::Broadcast
-+                    && chat.last_activity >= since - RECENT
-+                    && self.canonical_str(&chat.id) == chat.id
-+            })
-+            .take(MOST_CHATS)
-+        {
-+            let newest = self
-+                .archive
-+                .messages(&chat.id, None, LOOK_BACK)
-+                .unwrap_or_default()
-+                .iter()
-+                .rev()
-+                .find(|row| Anchor::usable(row))
-+                .filter(|row| row.timestamp > since)
-+                .map(Anchor::of);
-+            match newest {
-+                Some(from) => asked.push((
-+                    Owed {
-+                        known: self.known_before(&chat.id, since),
-+                        id: chat.id,
-+                    },
-+                    from,
-+                )),
-+                None => quiet.push(chat.id),
-+            }
-+        }
-+        (asked, quiet)
-+    }
-+
-+    /// The time of `chat`'s newest message from before `since`.
-+    fn known_before(&self, chat: &str, since: i64) -> i64 {
-+        self.archive
-+            .messages(chat, Some((since.saturating_add(1), "")), 1)
-+            .ok()
-+            .and_then(|rows| rows.last().map(|row| row.timestamp))
-+            .unwrap_or(i64::MIN)
-+    }
-+
-+    /// A live message was filed. A quiet chat's first message after the gap
-+    /// is the one to ask from: what went missing came before it.
-+    pub(super) fn catch_up_arrived(&mut self, chat: &str, message: &Message) {
-+        self.load_catch_up();
-+        let since = self.catch_up.waiting.since;
-+        if message.timestamp <= since
-+            || !Anchor::usable(message)
-+            || !self.catch_up.waiting.chats.remove(chat)
-+        {
-+            return;
-+        }
-+        self.catch_up.waiting.write(&self.waiting_note());
-+        log::info!("a quiet chat's next message came; asking the phone for what came before it");
-+        let owed = Owed {
-+            id: chat.to_owned(),
-+            known: self.known_before(chat, since),
-+        };
-+        self.catch_up.queue.push_back((owed, Anchor::of(message)));
-+    }
-+
-+    fn ask_catch_up(&mut self, chat: Owed, from: Anchor, pages: u32) {
-+        if self.request_history(
-+            chat.id.clone(),
-+            from.id,
-+            from.from_me,
-+            from.timestamp,
-+            false,
-+            true,
-+        ) {
-+            self.catch_up.asking = Some(Asking {
-+                chat,
-+                serial: self.older_serial,
-+                pages,
-+            });
-+        } else {
-+            self.catch_up.due = Some(Instant::now() + PACE);
-+        }
-+    }
-+
-+    /// Shows what a catch-up page brought, and asks for the page before it
-+    /// while every message so far is new. `answer_older` calls it for the
-+    /// request `State::owns`.
-+    pub(super) fn caught_up(&mut self, chat: ChatId) {
-+        let Some(asking) = self.catch_up.asking.take() else {
-+            return;
-+        };
-+        self.catch_up.due = Some(Instant::now() + PACE);
-+        self.catch_up.answered = true;
-+        let asked = PHONE_BATCH.max(1) as usize * asking.pages as usize;
-+        let rows = self
-+            .archive
-+            .messages(&chat, None, asked + PHONE_BATCH.max(1) as usize)
-+            .unwrap_or_default();
-+        let mut fresh: Vec<Message> = rows
-+            .into_iter()
-+            .filter(|row| row.timestamp > asking.chat.known)
-+            .collect();
-+        let further = (fresh.len() >= asked && asking.pages < MOST_PAGES)
-+            .then(|| fresh.iter().find(|row| Anchor::usable(row)).map(Anchor::of))
-+            .flatten();
-+        if !fresh.is_empty() {
-+            for message in &mut fresh {
-+                self.polish(message);
-+            }
-+            self.emit(Event::Messages {
-+                chat: chat.clone(),
-+                messages: fresh,
-+                older: false,
-+                complete: false,
-+            });
-+        }
-+        if let Some(from) = further {
-+            self.catch_up.due = None;
-+            self.ask_catch_up(asking.chat, from, asking.pages + 1);
-+        }
-+    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    #[test]
-+    fn a_catch_up_page_is_known_by_its_chat_and_serial() {
-+        let mut state = State::default();
-+        assert!(!state.owns("a@s.whatsapp.net", 3));
-+        state.asking = Some(Asking {
-+            chat: Owed {
-+                id: "a@s.whatsapp.net".into(),
-+                known: 0,
-+            },
-+            serial: 3,
-+            pages: 1,
-+        });
-+        assert!(state.owns("a@s.whatsapp.net", 3));
-+        assert!(!state.owns("a@s.whatsapp.net", 4));
-+        assert!(!state.owns("b@s.whatsapp.net", 3));
-+    }
-+
-+    const CHAT: &str = "4915700000009@s.whatsapp.net";
-+
-+    #[test]
-+    fn the_note_asks_from_the_newest_message_or_leaves_the_chat_waiting() {
-+        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
-+        worker.apply_history(
-+            super::super::chat_removal_tests::history(CHAT, &[1_000, 5_000]),
-+            true,
-+        );
-+        let (asked, quiet) = worker.catch_up_chats(3_000);
-+        assert_eq!(asked.len(), 1);
-+        assert!(quiet.is_empty());
-+        let (owed, from) = &asked[0];
-+        assert_eq!(owed.id, CHAT);
-+        assert_eq!(owed.known, 1_000, "the newest message from before the note");
-+        assert_eq!(from.id, "m5000", "asked from the newest message");
-+        assert_eq!(from.timestamp, 5_000);
-+        let (asked, quiet) = worker.catch_up_chats(6_000);
-+        assert!(asked.is_empty());
-+        assert_eq!(quiet, [CHAT], "nothing after the note's time to ask from");
-+        let (asked, quiet) = worker.catch_up_chats(5_000 + RECENT + 1);
-+        assert!(
-+            asked.is_empty() && quiet.is_empty(),
-+            "a chat quiet for a week before the note is not asked"
-+        );
-+    }
-+
-+    #[test]
-+    fn a_quiet_chats_next_message_is_asked_from() {
-+        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
-+        worker.apply_history(
-+            super::super::chat_removal_tests::history(CHAT, &[1_000, 5_000, 7_000]),
-+            true,
-+        );
-+        worker.catch_up.loaded = true;
-+        worker.catch_up.waiting.add(6_000, [CHAT.to_owned()]);
-+        let rows = worker.archive.messages(CHAT, None, 3).unwrap();
-+        worker.catch_up_arrived(CHAT, &rows[1]);
-+        assert!(
-+            worker.catch_up.queue.is_empty(),
-+            "a message from before the gap is not one after it"
-+        );
-+        worker.catch_up_arrived(CHAT, &rows[2]);
-+        assert!(worker.catch_up.waiting.chats.is_empty());
-+        let (owed, from) = worker.catch_up.queue.front().expect("queued");
-+        assert_eq!(owed.id, CHAT);
-+        assert_eq!(owed.known, 5_000);
-+        assert_eq!(from.id, "m7000");
-+        worker.catch_up_arrived(CHAT, &rows[2]);
-+        assert_eq!(worker.catch_up.queue.len(), 1, "asked once");
-+    }
-+
-+    #[test]
-+    fn the_waiting_note_keeps_the_earliest_time_and_reads_back() {
-+        let path =
-+            std::env::temp_dir().join(format!("zapfast-missed-chats-test-{}", std::process::id()));
-+        let mut waiting = Waiting::default();
-+        waiting.add(500, ["a@s.whatsapp.net".to_owned()]);
-+        waiting.add(300, ["b@g.us".to_owned()]);
-+        waiting.add(100, Vec::new());
-+        assert_eq!(waiting.since, 300, "an empty addition changes nothing");
-+        waiting.write(&path);
-+        assert_eq!(Waiting::read(&path), waiting);
-+        waiting.chats.clear();
-+        waiting.write(&path);
-+        assert!(!path.exists(), "an empty note goes");
-+    }
-+
-+    #[test]
-+    fn a_catch_up_page_shows_what_came_after_the_known_message() {
-+        let (mut worker, events, _, _) = super::super::receipt_tests::worker();
-+        worker.apply_history(
-+            super::super::chat_removal_tests::history(CHAT, &[90, 100]),
-+            true,
-+        );
-+        worker.pending_older.insert(
-+            CHAT.to_owned(),
-+            OlderRequest {
-+                asked: Instant::now(),
-+                before: (i64::MAX, String::new()),
-+                explicit: false,
-+                background: true,
-+                serial: 5,
-+                request: Some("catch-up".into()),
-+            },
-+        );
-+        worker.catch_up.asking = Some(Asking {
-+            chat: Owed {
-+                id: CHAT.into(),
-+                known: 100,
-+            },
-+            serial: 5,
-+            pages: 1,
-+        });
-+        let _ = std::iter::from_fn(|| events.try_recv().ok()).count();
-+        let filed = worker.apply_history(
-+            super::super::chat_removal_tests::history(CHAT, &[90, 100, 150, 160]),
-+            false,
-+        );
-+        worker.answer_older(filed, Some("catch-up"));
-+        let shown: Vec<Vec<String>> = std::iter::from_fn(|| events.try_recv().ok())
-+            .filter_map(|event| match event {
-+                Event::Messages {
-+                    chat,
-+                    messages,
-+                    older: false,
-+                    ..
-+                } if chat == CHAT => Some(messages.into_iter().map(|message| message.id).collect()),
-+                _ => None,
-+            })
-+            .collect();
-+        assert_eq!(shown, [vec!["m150".to_owned(), "m160".to_owned()]]);
-+        assert!(worker.pending_older.is_empty());
-+        assert!(
-+            worker.catch_up.asking.is_none(),
-+            "two new messages need no page before"
-+        );
-+        assert!(
-+            worker.catch_up.due.is_some(),
-+            "the next chat waits its turn"
-+        );
-+        assert!(worker.catch_up.answered);
-+    }
-+}
 diff --git a/src/lib.rs b/src/lib.rs
 index a75689c4..1c29b74e 100644
 --- a/src/lib.rs
@@ -685,27 +109,25 @@ index 1939484d..41742426 100644
  
 diff --git a/src/stall_guard.rs b/src/stall_guard.rs
 new file mode 100644
-index 00000000..45467618
+index 00000000..507a954a
 --- /dev/null
 +++ b/src/stall_guard.rs
-@@ -0,0 +1,424 @@
-+//! Patched build: notices when message handling stops, and makes sure what
-+//! arrived meanwhile is asked for again.
+@@ -0,0 +1,384 @@
++//! Patched build: notices when message handling stops.
 +//!
 +//! The WhatsApp library confirms each message to WhatsApp as it arrives and
 +//! queues it for the worker, which files it. A worker that stops coming round
-+//! leaves that queue growing in memory: WhatsApp counts the messages as
-+//! delivered, so closing ZapFast loses them, and nothing on screen says so.
++//! leaves that queue growing in memory, and nothing on screen says so.
++//! WhatsApp counts those messages as delivered and never sends them again,
++//! so each one is also kept in the account's inbox (`archive::inbox`) until
++//! it is filed, and the next start files what this one could not.
 +//!
 +//! The worker's loop comes round at least every five seconds (its link
 +//! check), so a loop that has not come round for two minutes is stuck. A
 +//! plain thread outside the async runtime watches for that, since a stuck
-+//! runtime cannot watch itself. It logs what the worker was handling, shows
-+//! a bar with Restart, and leaves a note in the account's folder. The next
-+//! start reads the note and asks the phone for the newest messages of recent
-+//! chats (`backend::worker::catch_up`). A worker that comes round again files
-+//! its queue after all, so the note it left goes and the bar hides. Quitting
-+//! while the worker is still busy leaves the note too (`note_lost`).
++//! runtime cannot watch itself. It logs what the worker was handling and
++//! shows a bar with Restart. A worker that comes round again files its
++//! queue after all, and the bar hides.
 +
 +use std::borrow::Cow;
 +use std::path::{Path, PathBuf};
@@ -720,9 +142,6 @@ index 00000000..45467618
 +/// A watcher that slept this much longer than it asked was suspended with
 +/// the machine; the worker gets a fresh start from the wake.
 +const SUSPEND_GAP: Duration = Duration::from_secs(30);
-+/// The note in the account's folder: the Unix time from which messages may
-+/// have been lost.
-+pub const MARKER: &str = "missed-messages";
 +/// What the worker is doing while it waits for work.
 +const WAITING: &str = "waiting for work";
 +
@@ -764,42 +183,17 @@ index 00000000..45467618
 +    }
 +}
 +
-+/// The note's path in an account's folder.
-+pub fn marker(state: &Path) -> PathBuf {
-+    state.join(MARKER)
-+}
-+
-+/// When messages may have started going missing, if a note says so.
-+pub fn missed_since(marker: &Path) -> Option<i64> {
-+    std::fs::read_to_string(marker).ok()?.trim().parse().ok()
-+}
-+
-+/// Notes that messages may have gone missing from `since`, keeping an
-+/// earlier time already noted.
-+pub fn mark(marker: &Path, since: i64) {
-+    let since = missed_since(marker).map_or(since, |noted| noted.min(since));
-+    if let Err(error) = std::fs::write(marker, since.to_string()) {
-+        log::warn!("could not note that messages may be missing: {error}");
-+    }
-+}
-+
-+/// Forgets the note: nothing is missing any more.
-+pub fn clear(marker: &Path) {
-+    match std::fs::remove_file(marker) {
-+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-+            log::warn!("could not remove the missing-messages note: {error}");
++/// Removes the notes an earlier patched build left in an account's folder,
++/// which nothing reads any more.
++pub fn forget_old_notes(state: &Path) {
++    for note in ["missed-messages", "missed-chats"] {
++        match std::fs::remove_file(state.join(note)) {
++            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
++                log::warn!("could not remove an old note: {error}");
++            }
++            _ => {}
 +        }
-+        _ => {}
 +    }
-+}
-+
-+/// Quitting left a worker still at work: what it had queued is lost with
-+/// the process.
-+pub fn note_lost(state: &Path) {
-+    log::warn!(
-+        "messages queued for filing were lost on quitting; the next start asks the phone for them"
-+    );
-+    mark(&marker(state), crate::util::now());
 +}
 +
 +/// What the worker's loop shares with its watcher.
@@ -824,14 +218,14 @@ index 00000000..45467618
 +}
 +
 +impl Heartbeat {
-+    /// A heartbeat with a watcher, which notes stalls in `marker` and wakes
-+    /// the window to show or hide the bar. The watcher ends with the worker.
-+    pub fn watched(marker: PathBuf, waker: crate::backend::Waker) -> Self {
++    /// A heartbeat with a watcher, which wakes the window to show or hide
++    /// the bar. The watcher ends with the worker.
++    pub fn watched(waker: crate::backend::Waker) -> Self {
 +        let heartbeat = Self::default();
 +        let watched = Arc::downgrade(&heartbeat.0);
 +        let spawned = std::thread::Builder::new()
 +            .name("zapfast-stall-guard".into())
-+            .spawn(move || watch(watched, marker, waker));
++            .spawn(move || watch(watched, waker));
 +        if let Err(error) = spawned {
 +            log::warn!("could not start the stall guard: {error}");
 +        }
@@ -872,12 +266,9 @@ index 00000000..45467618
 +    }
 +}
 +
-+fn watch(heartbeat: Weak<Inner>, marker: PathBuf, waker: crate::backend::Waker) {
++fn watch(heartbeat: Weak<Inner>, waker: crate::backend::Waker) {
 +    let mut judge = Judge::default();
 +    let mut woke = Instant::now();
-+    // Whether the note was there before this stall: then it is not this
-+    // stall's to take back.
-+    let mut noted_before = false;
 +    loop {
 +        std::thread::sleep(LOOK_EVERY);
 +        let Some(inner) = heartbeat.upgrade() else {
@@ -892,12 +283,10 @@ index 00000000..45467618
 +            Look::Fine => {}
 +            Look::Stuck(quiet) => {
 +                log::warn!(
-+                    "message handling stuck for {} s while {}; messages arriving now are not filed",
++                    "message handling stuck for {} s while {}; messages arriving now wait in the inbox",
 +                    quiet.as_secs(),
 +                    inner.doing()
 +                );
-+                noted_before = missed_since(&marker).is_some();
-+                mark(&marker, crate::util::now() - quiet.as_secs() as i64);
 +                STUCK.fetch_add(1, Ordering::Relaxed);
 +                waker.wake();
 +            }
@@ -906,9 +295,6 @@ index 00000000..45467618
 +                    "message handling came back after {} s; what waited is filed now",
 +                    stuck.as_secs()
 +                );
-+                if !noted_before {
-+                    clear(&marker);
-+                }
 +                STUCK.fetch_sub(1, Ordering::Relaxed);
 +                waker.wake();
 +            }
@@ -1093,23 +479,21 @@ index 00000000..45467618
 +    }
 +
 +    #[test]
-+    fn the_note_keeps_the_earliest_time_and_goes() {
++    fn old_notes_go_and_other_files_stay() {
 +        let dir = std::env::temp_dir().join(format!(
 +            "zapfast-stall-guard-{}-{}",
 +            std::process::id(),
 +            crate::util::now()
 +        ));
 +        std::fs::create_dir_all(&dir).unwrap();
-+        let note = marker(&dir);
-+        assert_eq!(missed_since(&note), None);
-+        mark(&note, 2_000);
-+        mark(&note, 3_000);
-+        assert_eq!(missed_since(&note), Some(2_000));
-+        mark(&note, 1_000);
-+        assert_eq!(missed_since(&note), Some(1_000));
-+        clear(&note);
-+        assert_eq!(missed_since(&note), None);
-+        clear(&note);
++        for name in ["missed-messages", "missed-chats", "archive.db"] {
++            std::fs::write(dir.join(name), "1").unwrap();
++        }
++        forget_old_notes(&dir);
++        forget_old_notes(&dir);
++        assert!(!dir.join("missed-messages").exists());
++        assert!(!dir.join("missed-chats").exists());
++        assert!(dir.join("archive.db").exists());
 +        let _ = std::fs::remove_dir_all(&dir);
 +    }
 +}
@@ -1138,7 +522,7 @@ index 625d6532..402bf16d 100644
      let (icon, text, color, retry, download) = match &app.link {
 diff --git a/src/ui/stall.rs b/src/ui/stall.rs
 new file mode 100644
-index 00000000..437f3f7c
+index 00000000..ece52d73
 --- /dev/null
 +++ b/src/ui/stall.rs
 @@ -0,0 +1,59 @@
@@ -1152,8 +536,8 @@ index 00000000..437f3f7c
 +use crate::theme::{self, Icon};
 +
 +/// Draws the bar in the banner's place while message handling is stuck.
-+/// Restart quits and starts a fresh copy, which asks the phone for what
-+/// arrived meanwhile. Returns whether the bar was drawn.
++/// Restart quits and starts a fresh copy, which files what arrived
++/// meanwhile from the inbox. Returns whether the bar was drawn.
 +pub(super) fn banner(app: &mut App, ui: &mut egui::Ui) -> bool {
 +    if !crate::stall_guard::stalled() {
 +        return false;
@@ -1177,7 +561,7 @@ index 00000000..437f3f7c
 +                    ui,
 +                    crate::i18n::gettext(
 +                        app.locale,
-+                        "New messages aren't coming in. Restart to fetch them from your phone.",
++                        "New messages are stuck. Restart to show them.",
 +                    ),
 +                    theme::medium(13.0),
 +                    palette.text,
