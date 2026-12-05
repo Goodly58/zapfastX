@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index cf8d839..1bb8379 100644
+index 1bbbeac4..88ae93cb 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -958,6 +958,8 @@ pub struct App {
+@@ -965,6 +965,8 @@ pub struct App {
      pub window_hidden: bool,
      /// Whether window close should keep the process running.
      pub hide_intent: bool,
@@ -11,7 +11,7 @@ index cf8d839..1bb8379 100644
      /// Whether a headless app should create a window.
      pub wants_show: bool,
      /// A hidden start whose tray item no panel shows yet waits until then
-@@ -1254,6 +1256,8 @@ impl fastframe_shell::Resident for App {
+@@ -1265,6 +1267,8 @@ impl fastframe_shell::Resident for App {
              fastframe_shell::Headless::Quit
          } else if self.wants_show {
              fastframe_shell::Headless::Show
@@ -20,7 +20,7 @@ index cf8d839..1bb8379 100644
          } else {
              fastframe_shell::Headless::Wait
          }
-@@ -1296,6 +1300,52 @@ const TRAY_WAIT: Duration = Duration::from_secs(30);
+@@ -1307,6 +1311,52 @@ const TRAY_WAIT: Duration = Duration::from_secs(30);
  /// work and disconnect.
  const QUIT_WAIT: Duration = Duration::from_secs(10);
  
@@ -73,15 +73,15 @@ index cf8d839..1bb8379 100644
  const TRAY_SHOW: &str = "show";
  const TRAY_LOCK: &str = "lock";
  const TRAY_QUIT: &str = "quit";
-@@ -1808,6 +1858,7 @@ impl App {
-             tray_lockable,
+@@ -1824,6 +1874,7 @@ impl App {
+             tray_locale: locale,
              window_hidden: false,
              hide_intent: false,
 +            closing: None,
              wants_show: false,
              tray_wait: None,
              tray_clicked: None,
-@@ -2547,6 +2598,10 @@ impl App {
+@@ -2607,6 +2658,10 @@ impl App {
          if !self.account().settings.notifications || self.power.conditions().display_off {
              return;
          }
@@ -92,7 +92,7 @@ index cf8d839..1bb8379 100644
          let Some(chat) = self.chat(chat_id) else {
              return;
          };
-@@ -2703,6 +2758,9 @@ impl App {
+@@ -2766,6 +2821,9 @@ impl App {
  
      /// Initializes a newly created window.
      pub fn attach(&mut self, ctx: &egui::Context) {
@@ -102,7 +102,7 @@ index cf8d839..1bb8379 100644
          // Texture handles belong to the window's egui context. Keep the
          // underlying pictures and recreate handles for the new window.
          self.call_local_texture = None;
-@@ -7232,14 +7290,27 @@ impl App {
+@@ -7351,14 +7409,27 @@ impl App {
          // Close the window and continue headless when background mode is
          // enabled. Decided here rather than in `frame_ui`, which eframe skips
          // for a minimized window: closing one from the taskbar quit instead.
@@ -135,7 +135,7 @@ index cf8d839..1bb8379 100644
      pub fn load_custom_themes(&mut self) {
          let waker = self.waker.clone();
          self.custom_themes.start(
-@@ -7485,7 +7556,8 @@ impl App {
+@@ -7604,7 +7675,8 @@ impl App {
              | Action::ReplyInteractive { chat, .. }
              | Action::CreatePoll { chat, .. }
              | Action::VotePoll { chat, .. }
@@ -145,7 +145,7 @@ index cf8d839..1bb8379 100644
              Action::SendPending { account, chat, .. } if account == &self.account().id => {
                  Some(chat.as_str())
              }
-@@ -8537,6 +8609,9 @@ impl App {
+@@ -8689,6 +8761,9 @@ impl App {
                  // `Event::MessageDeleted` removes it and prunes the selection.
                  self.backend.send(Command::DeleteLocal { chat, id });
              }
@@ -155,7 +155,7 @@ index cf8d839..1bb8379 100644
              Action::Attach { documents } => {
                  if let Some(chat) = self.open_chat.clone() {
                      self.backend.send(Command::PickFiles { chat, documents });
-@@ -18299,7 +18374,7 @@ mod tests {
+@@ -18838,7 +18913,7 @@ mod tests {
  
      /// eframe runs only the logic pass for a minimized window, so closing one
      /// (from the taskbar, say) must still hide it to the tray rather than
@@ -164,7 +164,7 @@ index cf8d839..1bb8379 100644
      #[test]
      fn closing_a_minimized_window_hides_it_to_the_tray() {
          use fastframe_shell::{Closed, Resident};
-@@ -18322,7 +18397,8 @@ mod tests {
+@@ -18861,7 +18936,8 @@ mod tests {
          let mut app = self::app();
          app.test_tray_shown = Some(false);
          close_minimized(&mut app);
@@ -174,7 +174,7 @@ index cf8d839..1bb8379 100644
  
          let mut app = self::app();
          app.test_tray_shown = Some(true);
-@@ -18331,6 +18407,66 @@ mod tests {
+@@ -18870,6 +18946,66 @@ mod tests {
          assert_eq!(app.closed(), Closed::Quit);
      }
  
@@ -242,7 +242,7 @@ index cf8d839..1bb8379 100644
      /// a notification click or a second launch closes the window and asks the
      /// shell for a fresh one, which the compositor raises, unless the
 diff --git a/src/archive.rs b/src/archive.rs
-index 36ee10e..c83465d 100644
+index 9970dd07..76d7cb7d 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -30,6 +30,7 @@ mod receipts;
@@ -317,7 +317,7 @@ index 36ee10e..c83465d 100644
              ],
          )?;
          if matches!(message.content, Content::Image { motion: None, .. }) {
-@@ -2704,9 +2721,12 @@ impl Archive {
+@@ -2708,9 +2725,12 @@ impl Archive {
      }
  
      /// Advances delivery state, except that `Failed` may replace it. Stores the
@@ -331,7 +331,7 @@ index 36ee10e..c83465d 100644
          let changed = if status == Delivery::Failed {
              self.connection.execute(
                  "UPDATE messages SET status = ?3 WHERE chat = ?1 AND id = ?2",
-@@ -2716,14 +2736,15 @@ impl Archive {
+@@ -2720,14 +2740,15 @@ impl Archive {
              self.connection.execute(
                  &format!(
                      "UPDATE messages SET status = ?3, {column} = COALESCE({column}, ?4)
@@ -351,7 +351,7 @@ index 36ee10e..c83465d 100644
              )?
          };
          Ok(changed > 0)
-@@ -3069,7 +3090,7 @@ impl Archive {
+@@ -3073,7 +3094,7 @@ impl Archive {
      /// Clears all archived data during unlinking.
      pub fn clear(&self) -> Result<()> {
          self.connection.execute_batch(
@@ -360,7 +360,7 @@ index 36ee10e..c83465d 100644
          )
      }
  }
-@@ -3082,6 +3103,26 @@ fn saved_name(name: Option<String>) -> Option<String> {
+@@ -3086,6 +3107,26 @@ fn saved_name(name: Option<String>) -> Option<String> {
  
  #[cfg(test)]
  pub(crate) mod tests {
@@ -388,7 +388,7 @@ index 36ee10e..c83465d 100644
      pub(crate) fn reject_message(archive: &super::Archive, id: &str) {
          archive
 diff --git a/src/archive/receipts.rs b/src/archive/receipts.rs
-index 7e96cc5..bc31143 100644
+index 7e96cc53..bc311438 100644
 --- a/src/archive/receipts.rs
 +++ b/src/archive/receipts.rs
 @@ -130,7 +130,24 @@ impl Archive {
@@ -450,7 +450,7 @@ index 7e96cc5..bc31143 100644
          let archive = Archive::in_memory().unwrap();
 diff --git a/src/archive/sending.rs b/src/archive/sending.rs
 new file mode 100644
-index 0000000..d7fff78
+index 00000000..d7fff78e
 --- /dev/null
 +++ b/src/archive/sending.rs
 @@ -0,0 +1,330 @@
@@ -785,10 +785,10 @@ index 0000000..d7fff78
 +    }
 +}
 diff --git a/src/backend.rs b/src/backend.rs
-index e7432d2..b31d5a1 100644
+index 182ef25d..3936c45b 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -160,6 +160,14 @@ pub struct SendTurn {
+@@ -164,6 +164,14 @@ pub struct SendTurn {
      pub gate: crate::model::UploadGate,
  }
  
@@ -803,7 +803,7 @@ index e7432d2..b31d5a1 100644
  #[derive(Debug)]
  pub enum Command {
      FetchBlocklist,
-@@ -486,6 +494,11 @@ pub enum Command {
+@@ -490,6 +498,11 @@ pub enum Command {
          chat: ChatId,
          id: String,
      },
@@ -815,7 +815,7 @@ index e7432d2..b31d5a1 100644
      /// Completion of the account's deletion sync, before removing our copy.
      MessageDeletedForMe {
          generation: u64,
-@@ -1045,6 +1058,9 @@ pub enum Command {
+@@ -1065,6 +1078,9 @@ pub enum Command {
      /// Whether the person is looking at ZapFast. While they are not, the
      /// linked phone keeps receiving push notifications.
      SetOnline(bool),
@@ -825,7 +825,7 @@ index e7432d2..b31d5a1 100644
      Shutdown,
      /// Internal send result.
      Sent {
-@@ -1129,6 +1145,8 @@ pub enum Command {
+@@ -1149,6 +1165,8 @@ pub enum Command {
          /// Its place in the chat's line, for an attachment that waits for the
          /// one staged before it.
          turn: Option<SendTurn>,
@@ -835,10 +835,10 @@ index e7432d2..b31d5a1 100644
      /// Phone numbers a group's metadata named, as (privacy id, number).
      LearnNumbers(Vec<(String, String)>),
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d806c02..5e79ab6 100644
+index adff9521..d3569a43 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -933,6 +933,12 @@ pub async fn run(
+@@ -1198,6 +1198,12 @@ pub async fn run(
              }
          }
      };
@@ -851,7 +851,7 @@ index d806c02..5e79ab6 100644
      let (wa_sender, wa_events) = mpsc::unbounded_channel();
      let privacy_confirmed = archive
          .meta("chat_privacy_ready_v1")
-@@ -1110,6 +1116,8 @@ pub async fn run(
+@@ -1377,6 +1383,8 @@ pub async fn run(
          interactive_sending: HashMap::new(),
          awaiting_ack: HashMap::new(),
          send_turns: HashMap::new(),
@@ -860,7 +860,7 @@ index d806c02..5e79ab6 100644
          receipts_watch: None,
          receipts_pruned: Instant::now(),
          early: Default::default(),
-@@ -1254,6 +1262,8 @@ pub async fn run(
+@@ -1521,6 +1529,8 @@ pub async fn run(
                  worker.reconcile_call().await;
              }
          }
@@ -869,7 +869,7 @@ index d806c02..5e79ab6 100644
      }
      worker.stop_chat_export().await;
      worker.shutdown_call().await;
-@@ -1572,6 +1582,11 @@ struct Worker {
+@@ -1852,6 +1862,11 @@ struct Worker {
      awaiting_ack: HashMap<String, AwaitingAck>,
      /// Per chat, resolved when the attachment queued last has gone out.
      send_turns: HashMap<ChatId, oneshot::Receiver<()>>,
@@ -881,7 +881,7 @@ index d806c02..5e79ab6 100644
      /// The group message whose "Message info" is open.
      receipts_watch: Option<(ChatId, String)>,
      /// When receipts that never found their message were last dropped.
-@@ -2520,8 +2535,18 @@ impl Worker {
+@@ -2811,8 +2826,18 @@ impl Worker {
          match self.archive.restamp_sent(&chat, &ack.id, at.timestamp()) {
              Ok(changed) => {
                  self.awaiting_ack.remove(&ack.id);
@@ -901,7 +901,7 @@ index d806c02..5e79ab6 100644
                      self.emit_chat(&chat);
                  }
              }
-@@ -6222,7 +6247,15 @@ impl Worker {
+@@ -6566,7 +6591,15 @@ impl Worker {
              message.content.keep_local_paths(&existing.content);
              keep_live_location_notice(&mut message.content, existing);
          }
@@ -918,7 +918,7 @@ index d806c02..5e79ab6 100644
              log::warn!("could not store a message: {error}");
              return;
          }
-@@ -6232,7 +6265,7 @@ impl Worker {
+@@ -6576,7 +6609,7 @@ impl Worker {
              self.download(chat.clone(), message.id.clone());
          }
          // Only a stored message can be moved to the server's time.
@@ -927,7 +927,7 @@ index d806c02..5e79ab6 100644
              self.awaiting_ack.insert(
                  message.id.clone(),
                  AwaitingAck::Message(message.chat.clone()),
-@@ -6844,10 +6877,13 @@ impl Worker {
+@@ -7208,10 +7241,13 @@ impl Worker {
                  let existing = self.archive.message(&id, &row.id).ok().flatten();
                  // A transcript already on screen is not paged again, so a
                  // status history moves forward, such as a voice message the
@@ -945,7 +945,7 @@ index d806c02..5e79ab6 100644
                  // What the info panel listed for this row before it lands,
                  // so a change to its pictures, documents or links is told.
                  let before = existing.as_ref().map(|existing| existing.content.clone());
-@@ -7474,7 +7510,8 @@ impl Worker {
+@@ -7852,7 +7888,8 @@ impl Worker {
              | Command::SendSticker { chat, .. }
              | Command::SendGif { chat, .. }
              | Command::SendLocation { chat, .. }
@@ -955,7 +955,7 @@ index d806c02..5e79ab6 100644
              // A batch goes to every recipient or to none of them.
              Command::Forward { to_chats, .. } => to_chats
                  .iter()
-@@ -7841,6 +7878,7 @@ impl Worker {
+@@ -8221,6 +8258,7 @@ impl Worker {
              Command::DeleteLocal { chat, id } => {
                  self.delete_message_for_me(chat, id);
              }
@@ -963,7 +963,7 @@ index d806c02..5e79ab6 100644
              Command::MessageDeletedForMe {
                  generation,
                  chat,
-@@ -7941,7 +7979,13 @@ impl Worker {
+@@ -8326,7 +8364,13 @@ impl Worker {
                  row,
                  raw,
                  turn,
@@ -978,7 +978,7 @@ index d806c02..5e79ab6 100644
              Command::SendSticker {
                  chat,
                  path,
-@@ -9232,6 +9276,10 @@ impl Worker {
+@@ -9790,6 +9834,10 @@ impl Worker {
                  self.start_bot().await;
              }
              Command::Shutdown => {}
@@ -989,7 +989,7 @@ index d806c02..5e79ab6 100644
              Command::OlderSent {
                  chat,
                  serial,
-@@ -9274,6 +9322,19 @@ impl Worker {
+@@ -9832,6 +9880,19 @@ impl Worker {
                      }
                      return;
                  }
@@ -1009,7 +1009,7 @@ index d806c02..5e79ab6 100644
                  let status = match &error {
                      Some(_) => Delivery::Failed,
                      None => Delivery::Sent,
-@@ -9282,9 +9343,15 @@ impl Worker {
+@@ -9840,9 +9901,15 @@ impl Worker {
                      // A failed send is never acked; a retry stores the row again.
                      self.awaiting_ack.remove(&id);
                  }
@@ -1027,7 +1027,7 @@ index d806c02..5e79ab6 100644
                  self.emit_message(&chat, &id);
                  self.emit_chat(&chat);
                  self.advance_serial_forward(&id);
-@@ -9978,6 +10045,97 @@ impl Worker {
+@@ -10569,6 +10636,97 @@ impl Worker {
          }));
      }
  
@@ -1125,7 +1125,7 @@ index d806c02..5e79ab6 100644
      /// Sends a spot as a location, keeping the row locally the way a phone
      /// does, so the bubble shows before the phone acknowledges it.
      fn send_location(
-@@ -12061,6 +12219,7 @@ impl Worker {
+@@ -12754,6 +12912,7 @@ impl Worker {
              // Like the caption, the reply belongs to the first file.
              let quote = quote.take();
              let commands = self.commands.clone();
@@ -1133,7 +1133,7 @@ index d806c02..5e79ab6 100644
              let chat = chat.clone();
              let dir = self.dirs.media_cache_dir();
              let me = self.me();
-@@ -12140,6 +12299,7 @@ impl Worker {
+@@ -12835,6 +12994,7 @@ impl Worker {
                              row: Box::new(row),
                              raw,
                              turn: Some(turn),
@@ -1141,7 +1141,7 @@ index d806c02..5e79ab6 100644
                          });
                      }
                      // Cancelled on purpose: nothing to tell.
-@@ -12196,6 +12356,7 @@ impl Worker {
+@@ -12894,6 +13054,7 @@ impl Worker {
          }
          let (previous, turn) = self.send_turn(&chat);
          let commands = self.commands.clone();
@@ -1149,7 +1149,7 @@ index d806c02..5e79ab6 100644
          let dir = self.dirs.media_cache_dir();
          let me = self.me();
          // A pasted picture has no name; the strip calls it a picture.
-@@ -12249,6 +12410,7 @@ impl Worker {
+@@ -12949,6 +13110,7 @@ impl Worker {
                          row: Box::new(row),
                          raw,
                          turn: Some(turn),
@@ -1157,15 +1157,15 @@ index d806c02..5e79ab6 100644
                      });
                  }
                  Err(_) if uploading.cancelled() => {}
-@@ -12283,6 +12445,7 @@ impl Worker {
+@@ -12986,6 +13148,7 @@ impl Worker {
              return;
          };
          let commands = self.commands.clone();
 +        let hold = self.hold();
          let dir = self.dirs.media_cache_dir();
          let me = self.me();
-         tokio::spawn(async move {
-@@ -12310,6 +12473,7 @@ impl Worker {
+         let locale = self.locale;
+@@ -13015,6 +13178,7 @@ impl Worker {
                          row: Box::new(row),
                          raw,
                          turn: None,
@@ -1173,15 +1173,15 @@ index d806c02..5e79ab6 100644
                      });
                  }
                  Err(error) => {
-@@ -12375,6 +12539,7 @@ impl Worker {
+@@ -13086,6 +13250,7 @@ impl Worker {
              return;
          };
          let commands = self.commands.clone();
 +        let hold = self.hold();
          let dir = self.dirs.media_cache_dir();
          let me = self.me();
-         tokio::spawn(async move {
-@@ -12393,6 +12558,7 @@ impl Worker {
+         let locale = self.locale;
+@@ -13106,6 +13271,7 @@ impl Worker {
                          row: Box::new(row),
                          raw,
                          turn: None,
@@ -1189,15 +1189,15 @@ index d806c02..5e79ab6 100644
                      });
                  }
                  Err(error) => {
-@@ -12420,6 +12586,7 @@ impl Worker {
+@@ -13136,6 +13302,7 @@ impl Worker {
              return;
          };
          let commands = self.commands.clone();
 +        let hold = self.hold();
          let dir = self.dirs.media_cache_dir();
          let me = self.me();
-         tokio::spawn(async move {
-@@ -12454,6 +12621,7 @@ impl Worker {
+         let locale = self.locale;
+@@ -13172,6 +13339,7 @@ impl Worker {
                          row: Box::new(row),
                          raw,
                          turn: None,
@@ -1205,7 +1205,7 @@ index d806c02..5e79ab6 100644
                      });
                  }
                  Err(error) => {
-@@ -12764,6 +12932,13 @@ fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>
+@@ -13497,6 +13665,13 @@ fn apply_ephemeral_expiration(message: &mut wa::Message, expiration: Option<u32>
          .then_some(expiration)
  }
  
@@ -1219,7 +1219,7 @@ index d806c02..5e79ab6 100644
  #[allow(clippy::too_many_arguments)]
  async fn send_outgoing(
      client: Arc<Client>,
-@@ -21058,6 +21233,8 @@ mod receipt_tests {
+@@ -22350,6 +22525,8 @@ mod receipt_tests {
              interactive_sending: HashMap::new(),
              awaiting_ack: HashMap::new(),
              send_turns: HashMap::new(),
@@ -1228,7 +1228,7 @@ index d806c02..5e79ab6 100644
              receipts_watch: None,
              receipts_pruned: Instant::now(),
              early: Default::default(),
-@@ -21217,6 +21394,183 @@ mod receipt_tests {
+@@ -22509,6 +22686,183 @@ mod receipt_tests {
          }
      }
  
@@ -1412,7 +1412,7 @@ index d806c02..5e79ab6 100644
      fn receipt(chat: &str, ids: &[&str], kind: ReceiptType) -> wa_events::Receipt {
          let chat: Jid = chat.parse().expect("jid");
          wa_events::Receipt::builder()
-@@ -23347,6 +23701,34 @@ mod receipt_tests {
+@@ -24743,6 +25097,34 @@ mod receipt_tests {
          );
      }
  
@@ -1447,7 +1447,7 @@ index d806c02..5e79ab6 100644
      #[test]
      fn history_receipts_date_direct_ticks_and_fill_group_message_info() {
          use wa::web_message_info::Status;
-@@ -24604,6 +24986,120 @@ mod receipt_tests {
+@@ -26000,6 +26382,120 @@ mod receipt_tests {
          );
      }
  
@@ -1569,18 +1569,18 @@ index d806c02..5e79ab6 100644
      fn replying_on_the_phone_reads_only_preceding_messages() {
          let (mut worker, events, _inbox, _wa) = worker();
 diff --git a/src/backend/worker/stickers.rs b/src/backend/worker/stickers.rs
-index 131345f..f37151f 100644
+index 3c6ae1a6..3e221164 100644
 --- a/src/backend/worker/stickers.rs
 +++ b/src/backend/worker/stickers.rs
-@@ -1082,6 +1082,7 @@ impl Worker {
+@@ -1107,6 +1107,7 @@ impl Worker {
          };
          let publisher = self.me_name.clone().unwrap_or_default();
          let commands = self.commands.clone();
 +        let hold = self.hold();
          let media = self.dirs.media_cache_dir();
          let me = self.me();
-         tokio::spawn(async move {
-@@ -1098,6 +1099,7 @@ impl Worker {
+         let locale = self.locale;
+@@ -1126,6 +1127,7 @@ impl Worker {
                          row: Box::new(row),
                          raw,
                          turn: None,
@@ -1589,10 +1589,10 @@ index 131345f..f37151f 100644
                  }
                  Err(error) => {
 diff --git a/src/demo.rs b/src/demo.rs
-index fad0d96..9c3cdff 100644
+index f64c768c..a5368dfd 100644
 --- a/src/demo.rs
 +++ b/src/demo.rs
-@@ -2940,8 +2940,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+@@ -2995,8 +2995,9 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
              }
              "shortcuts" => app.dialog = Some(Dialog::Shortcuts),
              "about" => app.dialog = Some(Dialog::About),
@@ -1603,8 +1603,8 @@ index fad0d96..9c3cdff 100644
                  if let Some(message) = app
                      .open_chat
                      .clone()
-@@ -4083,6 +4084,20 @@ fn phone_menu_sample(app: &mut App) {
-     app.scroll_to_bottom = true;
+@@ -4236,6 +4237,20 @@ pub fn page_popup(page: &str) -> Option<egui::Id> {
+     })
  }
  
 +/// The Retry and Cancel menu of the newest message in the open chat that
@@ -1624,7 +1624,7 @@ index fad0d96..9c3cdff 100644
  pub fn phone_menu_popup_id() -> egui::Id {
      let start = PHONE_MENU_SAMPLE.find('+').unwrap();
      let end = start + "+1 (555) 010-2040".len();
-@@ -9737,6 +9752,7 @@ mod tests {
+@@ -9958,6 +9973,7 @@ mod tests {
              "shortcuts",
              "about",
              "failed",
@@ -1632,7 +1632,7 @@ index fad0d96..9c3cdff 100644
              "info",
              "info-media",
              "info-docs",
-@@ -13965,7 +13981,7 @@ mod tests {
+@@ -14471,7 +14487,7 @@ mod tests {
              assert!(
                  nodes
                      .iter()
@@ -1641,7 +1641,7 @@ index fad0d96..9c3cdff 100644
              );
          }
      }
-@@ -21277,12 +21293,74 @@ mod tests {
+@@ -22511,12 +22527,74 @@ mod tests {
              .filter(|(_, node)| {
                  node.label()
                      .or_else(|| node.value())
@@ -1718,13 +1718,13 @@ index fad0d96..9c3cdff 100644
      /// pointer: the row opens its message and the pin beside it steps to the
      /// next pin, and both are labelled buttons.
 diff --git a/src/main.rs b/src/main.rs
-index d939df6..b6a3174 100644
+index aca09faf..88b67426 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -421,6 +421,11 @@ fn run() -> eframe::Result<()> {
-         .demo_page
-         .as_deref()
-         .is_some_and(|page| page.split(',').any(|part| part.trim() == "phone-menu"));
+@@ -418,6 +418,11 @@ fn run() -> eframe::Result<()> {
+     });
+     #[cfg(feature = "demo")]
+     let demo_popup = cli.demo_page.as_deref().and_then(zapfast::demo::page_popup);
 +    #[cfg(feature = "demo")]
 +    let demo_not_sent_menu = cli
 +        .demo_page
@@ -1733,27 +1733,27 @@ index d939df6..b6a3174 100644
      let mut update_receipt = launch.receipt;
      // The link, archive, and tray outlive windows. The shell recreates a
      // window when the tray, a notification, or another launch requests one;
-@@ -508,6 +513,8 @@ fn run() -> eframe::Result<()> {
+@@ -519,6 +524,8 @@ fn run() -> eframe::Result<()> {
                          #[cfg(feature = "demo")]
-                         open_phone_menu: demo_phone_menu,
+                         open_popup: demo_popup,
                          #[cfg(feature = "demo")]
 +                        open_not_sent_menu: demo_not_sent_menu,
 +                        #[cfg(feature = "demo")]
                          tour,
                      }))
                  }),
-@@ -683,6 +690,8 @@ struct Shell {
+@@ -724,6 +731,8 @@ struct Shell {
      hover: Option<egui::Pos2>,
      #[cfg(feature = "demo")]
-     open_phone_menu: bool,
+     open_popup: Option<egui::Id>,
 +    #[cfg(feature = "demo")]
 +    open_not_sent_menu: bool,
  }
  
  /// Pending screenshot request.
-@@ -838,6 +847,12 @@ impl Shell {
-         if std::mem::take(&mut self.open_phone_menu) {
-             egui::Popup::open_id(ui.ctx(), zapfast::demo::phone_menu_popup_id());
+@@ -881,6 +890,12 @@ impl Shell {
+         if let Some(popup) = self.open_popup.take() {
+             egui::Popup::open_id(ui.ctx(), popup);
          }
 +        #[cfg(feature = "demo")]
 +        if std::mem::take(&mut self.open_not_sent_menu)
@@ -1765,10 +1765,10 @@ index d939df6..b6a3174 100644
          #[cfg(target_os = "macos")]
          app.match_window_transparency(ui.ctx(), self.transparent);
 diff --git a/src/model.rs b/src/model.rs
-index a89d214..0dd3959 100644
+index 7df8f97d..93e4f601 100644
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -3056,6 +3056,11 @@ pub enum Action {
+@@ -3167,6 +3167,11 @@ pub enum Action {
          chat: ChatId,
          id: String,
      },
@@ -1781,19 +1781,10 @@ index a89d214..0dd3959 100644
      SetStar {
          chat: ChatId,
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 8f8b831..c6960cd 100644
+index ad0611c0..ebc14941 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -58,7 +58,7 @@ const SELECT_GUTTER: f32 = SELECT_BOX + 14.0;
- /// Footer label on an outgoing message that failed to send.
- const NOT_SENT: &str = "Not sent";
- const NOT_SENT_HINT: &str =
--    "This message could not be sent, and ZapFast will not retry it. Send it again yourself.";
-+    "This message was not sent. Click Not sent to send it again or to cancel it.";
- 
- pub fn show(app: &mut App, ui: &mut egui::Ui) {
-     let Some(chat) = app.current_chat().cloned() else {
-@@ -6202,7 +6202,8 @@ fn bubble_frame(
+@@ -6287,7 +6287,8 @@ fn bubble_frame(
                  }
              };
              if over_picture && let Some(picture) = slot {
@@ -1803,7 +1794,7 @@ index 8f8b831..c6960cd 100644
              } else {
                  footer(ui, view, last, slot, starred, pinned, actions);
              }
-@@ -7129,6 +7130,8 @@ const OVER_PICTURE_INSET: Vec2 = vec2(10.0, 6.0);
+@@ -7238,6 +7239,8 @@ const OVER_PICTURE_INSET: Vec2 = vec2(10.0, 6.0);
  
  /// Paints the time and ticks over the bottom corner of a picture without a
  /// caption, in white on a soft dark scrim so they read on any picture.
@@ -1812,7 +1803,7 @@ index 8f8b831..c6960cd 100644
  fn footer_over_picture(
      ui: &mut egui::Ui,
      view: &View<'_>,
-@@ -7136,6 +7139,7 @@ fn footer_over_picture(
+@@ -7245,6 +7248,7 @@ fn footer_over_picture(
      picture: Rect,
      starred: bool,
      pinned: bool,
@@ -1820,7 +1811,7 @@ index 8f8b831..c6960cd 100644
      actions: &mut Vec<Action>,
  ) {
      let palette = &view.palette;
-@@ -7194,14 +7198,7 @@ fn footer_over_picture(
+@@ -7306,18 +7310,7 @@ fn footer_over_picture(
              failed.size(),
          );
          ui.painter().galley(label.min, failed, Color32::WHITE);
@@ -1830,16 +1821,25 @@ index 8f8b831..c6960cd 100644
 -            ui.scope_id().with(("not-sent", &message.id)),
 -            Sense::hover(),
 -        );
--        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, NOT_SENT_HINT));
--        response.on_hover_text(NOT_SENT_HINT);
+-        let hint = crate::i18n::gettext(
+-            view.locale,
+-            "This message could not be sent, and ZapFast will not retry it. Send it again yourself.",
+-        );
+-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, hint.as_ref()));
+-        response.on_hover_text(hint);
 +        not_sent_menu(ui, view, message, label, menu, actions);
      }
      if pinned {
          x -= FOOTER_MARK_SLOT;
-@@ -7282,6 +7279,50 @@ fn not_sent(message: &Message) -> bool {
+@@ -7398,6 +7391,55 @@ fn not_sent(message: &Message) -> bool {
      message.from_me && message.status == Delivery::Failed
  }
  
++/// Patched build: the "Not sent" label's hint, now that it opens Retry and
++/// Cancel.
++const NOT_SENT_HINT: &str =
++    "This message was not sent. Click Not sent to send it again or to cancel it.";
++
 +/// The popup a not-sent message's label opens in its bubble's footer. An
 +/// album's tile has its own, since the album's last message shows both.
 +pub(crate) fn not_sent_menu_id(chat: &str, id: &str) -> egui::Id {
@@ -1861,9 +1861,9 @@ index 8f8b831..c6960cd 100644
 +    let response = ui
 +        .interact(label, menu.with("label"), Sense::click())
 +        .on_hover_cursor(egui::CursorIcon::PointingHand);
-+    response
-+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, NOT_SENT_HINT));
-+    let response = response.on_hover_text(NOT_SENT_HINT);
++    let hint = crate::i18n::gettext(view.locale, NOT_SENT_HINT);
++    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint.as_ref()));
++    let response = response.on_hover_text(hint);
 +    let palette = &view.palette;
 +    let retry = crate::i18n::gettext(view.locale, "Retry");
 +    let cancel = crate::i18n::gettext(view.locale, "Cancel");
@@ -1887,7 +1887,7 @@ index 8f8b831..c6960cd 100644
  /// Paints the time and ticks at the bubble's right edge without widening it.
  fn footer(
      ui: &mut egui::Ui,
-@@ -7392,16 +7433,8 @@ fn footer(
+@@ -7515,20 +7557,8 @@ fn footer(
              failed.size(),
          );
          ui.painter().galley(label.min, failed, palette.text);
@@ -1899,14 +1899,18 @@ index 8f8b831..c6960cd 100644
 -            ui.scope_id().with(("not-sent", &message.id)),
 -            Sense::hover(),
 -        );
--        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, NOT_SENT_HINT));
--        response.on_hover_text(NOT_SENT_HINT);
+-        let hint = crate::i18n::gettext(
+-            view.locale,
+-            "This message could not be sent, and ZapFast will not retry it. Send it again yourself.",
+-        );
+-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, hint.as_ref()));
+-        response.on_hover_text(hint);
 +        let menu = not_sent_menu_id(&message.chat, &message.id);
 +        not_sent_menu(ui, view, message, label, menu, actions);
      }
      if starred {
          x -= FOOTER_MARK_SLOT;
-@@ -7614,6 +7647,7 @@ pub(crate) fn menu_width(
+@@ -7854,6 +7884,7 @@ pub(crate) fn menu_width(
  fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
      use crate::i18n::gettext;
      [
@@ -1914,7 +1918,7 @@ index 8f8b831..c6960cd 100644
          gettext(locale, "Reply"),
          gettext(locale, "Reply privately"),
          gettext(locale, "Star"),
-@@ -7944,6 +7978,19 @@ fn context_menu(
+@@ -8184,6 +8215,19 @@ fn context_menu(
          first.get_or_insert(response.id);
          response.clicked()
      };
@@ -1934,7 +1938,7 @@ index 8f8b831..c6960cd 100644
      if can_reply(&message.content)
          && item(ui, Icon::Reply, &crate::i18n::gettext(view.locale, "Reply"))
      {
-@@ -9769,7 +9816,8 @@ fn album_tile(
+@@ -10015,7 +10059,8 @@ fn album_tile(
          if not_sent(message) {
              let starred = view.starred.is_some_and(|ids| ids.contains(&message.id));
              let pinned = view.pins.is_some_and(|ids| ids.contains(&message.id));
@@ -1944,7 +1948,7 @@ index 8f8b831..c6960cd 100644
          }
      }
      // A motion photo in an album keeps its own badge and clip.
-@@ -14162,6 +14210,7 @@ END:VCARD"
+@@ -14574,6 +14619,7 @@ END:VCARD"
                              picture,
                              starred,
                              pinned,
@@ -1952,7 +1956,7 @@ index 8f8b831..c6960cd 100644
                              &mut Vec::new(),
                          );
                      },
-@@ -14806,8 +14855,19 @@ mod reaction_tests {
+@@ -15254,8 +15300,19 @@ mod reaction_tests {
          let directory = tempfile::tempdir().unwrap();
          let file = directory.path().join("photo.jpg");
          std::fs::write(&file, b"jpeg").unwrap();

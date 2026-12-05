@@ -1,0 +1,186 @@
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 6322cbbf..9ec2af77 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -1385,6 +1385,7 @@ pub async fn run(
+     };
+     worker.load_state();
+     crate::kept_revokes::load(&worker.archive);
++    crate::kept_edits::load(&worker.archive);
+     worker.backfill();
+     worker.backfill_lottie_stickers();
+     worker.backfill_extended_polls();
+@@ -5755,6 +5756,12 @@ impl Worker {
+                         let existing = self.archive.message(&chat, &target).ok().flatten();
+                         if let Some(existing) = &existing {
+                             content.keep_local_paths(&existing.content);
++                            // Patched build: keep what it said before.
++                            crate::kept_edits::remember(
++                                &self.archive,
++                                existing,
++                                &content.full_summary(),
++                            );
+                         }
+                         if let Ok(true) = self
+                             .archive
+diff --git a/src/kept_edits.rs b/src/kept_edits.rs
+new file mode 100644
+index 00000000..2b6376a9
+--- /dev/null
++++ b/src/kept_edits.rs
+@@ -0,0 +1,86 @@
++//! Patched build: when someone edits a message, what it said before stays
++//! here, shown when you hover its "edited" mark.
++//!
++//! The archive's meta table keeps each message's earlier versions, oldest
++//! first, so they survive restarts. As with [`crate::kept_revokes`], the map is
++//! process-wide: the backend fills it and the conversation reads it.
++
++use std::collections::HashMap;
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++use crate::archive::Archive;
++use crate::model::Message;
++
++const META_KEY: &str = "fork_kept_edits";
++
++/// Earlier versions by `chat\tid`, oldest first.
++type Versions = HashMap<String, Vec<String>>;
++
++fn kept() -> &'static Mutex<Versions> {
++    static KEPT: OnceLock<Mutex<Versions>> = OnceLock::new();
++    KEPT.get_or_init(Default::default)
++}
++
++fn key(chat: &str, id: &str) -> String {
++    format!("{chat}\t{id}")
++}
++
++fn stored(archive: &Archive) -> Versions {
++    archive
++        .meta(META_KEY)
++        .ok()
++        .flatten()
++        .and_then(|json| serde_json::from_str(&json).ok())
++        .unwrap_or_default()
++}
++
++/// Restores the earlier versions this archive kept, when the backend starts.
++pub fn load(archive: &Archive) {
++    let stored = stored(archive);
++    kept()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .extend(stored);
++}
++
++/// Keeps what someone else's message said before an edit replaces it with
++/// `new_text`. Our own edits are left alone: we know what we wrote.
++pub fn remember(archive: &Archive, old: &Message, new_text: &str) {
++    if old.from_me {
++        return;
++    }
++    let before = old.content.full_summary();
++    if before.is_empty() || before == new_text {
++        return;
++    }
++    let key = key(&old.chat, &old.id);
++    let mut stored = stored(archive);
++    let versions = stored.entry(key.clone()).or_default();
++    // The same edit can arrive twice, live and again from history.
++    if versions.last() == Some(&before) {
++        return;
++    }
++    versions.push(before);
++    let versions = versions.clone();
++    match serde_json::to_string(&stored) {
++        Ok(json) => {
++            if let Err(error) = archive.set_meta(META_KEY, &json) {
++                log::warn!("could not save an earlier version: {error}");
++            }
++        }
++        Err(error) => log::warn!("could not encode earlier versions: {error}"),
++    }
++    kept()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .insert(key, versions);
++}
++
++/// What the message said before its edits, oldest first.
++pub fn versions(chat: &str, id: &str) -> Option<Vec<String>> {
++    kept()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .get(&key(chat, id))
++        .cloned()
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index f9baef0d..8a8ff7c6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,6 +33,7 @@ pub mod i18n;
+ pub mod image_cache;
+ pub mod image_preview;
+ pub mod ime;
++pub mod kept_edits;
+ pub mod kept_revokes;
+ pub mod lottie;
+ #[cfg(target_os = "macos")]
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 2aafa7e1..80ce5b78 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -6965,6 +6965,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
+     }
+ }
+ 
++/// Patched build: the tooltip on "edited", with what the message said before.
++/// Each version goes through the bidi layout bubbles use, so right-to-left
++/// text keeps its word order.
++fn earlier_versions(ui: &mut egui::Ui, versions: &[String]) {
++    ui.label(match versions {
++        [_] => "Before the edit:",
++        _ => "Earlier versions, oldest first:",
++    });
++    let color = ui.visuals().text_color();
++    for version in versions {
++        let mut job = egui::text::LayoutJob::single_section(
++            version.clone(),
++            egui::TextFormat::simple(theme::regular(14.0), color),
++        );
++        job.wrap.max_width = 360.0;
++        ui.label(crate::bidi::layout_job(ui, job));
++    }
++}
++
+ /// Width of the message footer, including the room its marks take.
+ fn footer_width(
+     ui: &egui::Ui,
+@@ -7313,11 +7332,23 @@ fn footer(
+     }
+     if let Some(edited) = edited {
+         x -= edited.size().x + 4.0;
+-        ui.painter().galley(
++        let label = Rect::from_min_size(
+             pos2(x, rect.center().y - edited.size().y / 2.0),
+-            edited,
+-            palette.dim,
++            edited.size(),
+         );
++        ui.painter().galley(label.min, edited, palette.dim);
++        // Patched build: hovering "edited" shows what the message said before.
++        if message.edited
++            && let Some(versions) = crate::kept_edits::versions(&message.chat, &message.id)
++        {
++            let response = ui
++                .interact(label, ui.id().with(("edited", &message.id)), Sense::hover())
++                .on_hover_cursor(egui::CursorIcon::Help);
++            // Opens at once, without the usual tooltip delay.
++            if response.hovered() {
++                response.show_tooltip_ui(|ui| earlier_versions(ui, &versions));
++            }
++        }
+     }
+     if let Some(failed) = failed {
+         x -= failed.size().x + 6.0;

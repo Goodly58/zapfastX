@@ -1,0 +1,191 @@
+diff --git a/src/archive.rs b/src/archive.rs
+index d4a2af9a..b6d31d4d 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -772,6 +772,16 @@ impl Archive {
+         Ok(())
+     }
+ 
++    /// Patched build: forgets every one-to-one chat's history start mark,
++    /// returning how many were set.
++    pub fn reset_direct_history_starts(&self) -> Result<usize> {
++        Ok(self.connection.execute(
++            "UPDATE chats SET history_start = 0 \
++             WHERE history_start = 1 AND id LIKE '%@s.whatsapp.net'",
++            [],
++        )?)
++    }
++
+     /// Whether the phone said this chat's history starts at what we hold.
+     pub fn history_start(&self, id: &str) -> Result<bool> {
+         Ok(self
+@@ -4597,6 +4607,26 @@ pub(crate) mod tests {
+         );
+     }
+ 
++    /// Patched build: the one-time reset forgets one-to-one chats' marks
++    /// and keeps groups'.
++    #[test]
++    fn resetting_history_starts_keeps_groups() {
++        let connection = Connection::open_in_memory().expect("opens");
++        connection.execute_batch(SCHEMA).expect("the older schema");
++        connection
++            .execute_batch(
++                "INSERT INTO chats (id, name, kind) VALUES ('1@s.whatsapp.net', 'A', 'direct');\
++                 INSERT INTO chats (id, name, kind) VALUES ('2@g.us', 'G', 'group');",
++            )
++            .expect("rows");
++        let archive = Archive::prepare(connection).expect("prepares");
++        archive.set_history_start("1@s.whatsapp.net").unwrap();
++        archive.set_history_start("2@g.us").unwrap();
++        assert_eq!(archive.reset_direct_history_starts().unwrap(), 1);
++        assert!(!archive.history_start("1@s.whatsapp.net").unwrap());
++        assert!(archive.history_start("2@g.us").unwrap());
++    }
++
+     #[test]
+     fn group_info_is_kept() {
+         let archive = Archive::in_memory().expect("opens");
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 188d287f..244e7c69 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -50,6 +50,7 @@ mod device_store;
+ mod disappearing;
+ mod download_folders;
+ mod early_events;
++mod history_ids;
+ // Patched build: names a file manager reads.
+ mod file_names;
+ use early_events::WaitingReaction;
+@@ -1414,6 +1415,8 @@ pub async fn run(
+     worker.backfill_group_status_mentions();
+     worker.backfill_interactive();
+     worker.adopt_broadcast_lists();
++    // Patched build: see `history_ids`.
++    worker.reset_history_starts_once();
+     worker.relocate_media();
+     discard_attachment_staging(&worker.dirs.media_cache_dir());
+     discard_attachment_staging(&worker.dirs.sticker_cache_dir());
+@@ -6904,6 +6907,12 @@ impl Worker {
+                             chat.poll_updates.len(),
+                             chat.diagnostics,
+                         );
++                        // Patched build: see `history_ids`.
++                        log::info!(
++                            "history reload: answered under a {} id; more on the phone: {:?}",
++                            history_ids::id_kind(&chat.id),
++                            chat.more_on_phone
++                        );
+                     }
+                 }
+                 let filed = self.apply_history(parsed, !on_demand);
+@@ -7738,6 +7747,8 @@ impl Worker {
+             }
+             return false;
+         };
++        // Patched build: a one-to-one chat is asked under its privacy id.
++        let lid = self.history_lid(&jid);
+         self.older_serial += 1;
+         let serial = self.older_serial;
+         self.pending_older.insert(
+@@ -7755,6 +7766,11 @@ impl Worker {
+         let locale = self.locale;
+ 
+         tokio::spawn(async move {
++            let jid = lid.unwrap_or(jid);
++            log::info!(
++                "history request: asking under a {} id",
++                history_ids::id_kind(&jid.to_string())
++            );
+             match client
+                 // Despite its `Ms` name, the protocol field takes Unix seconds.
+                 // https://github.com/tulir/whatsmeow/commit/54650307d891f89ab346a57953d316106caee371
+diff --git a/src/backend/worker/history_ids.rs b/src/backend/worker/history_ids.rs
+new file mode 100644
+index 00000000..68de0732
+--- /dev/null
++++ b/src/backend/worker/history_ids.rs
+@@ -0,0 +1,82 @@
++//! Patched build: asks the phone for a one-to-one chat's history under the
++//! chat's privacy id.
++//!
++//! Once WhatsApp has moved a one-to-one chat to privacy ids, the phone files
++//! it under that id and answers a history request made under the phone
++//! number with no messages at all; asked under the privacy id, it sends the
++//! page. The archive keeps such a chat under the phone number, so the request
++//! goes out under the privacy id the worker has learnt for it, which it has
++//! for every chat whose messages came under one. A number with no known
++//! privacy id is asked as before.
++
++use super::*;
++
++/// Left in the account's folder once the reset below has run.
++const RESET_NOTE: &str = "history-ids-reset";
++
++impl Worker {
++    /// The privacy id the worker knows for `jid`, when it is a phone number.
++    pub(super) fn history_lid(&self, jid: &Jid) -> Option<Jid> {
++        jid.is_pn().then(|| self.alt_jid(jid)).flatten()
++    }
++
++    /// An empty answer to a request made under a phone number may have
++    /// marked a chat as holding nothing older. Those marks are forgotten
++    /// once, so scrolling up asks the phone again, under the right id.
++    pub(super) fn reset_history_starts_once(&self) {
++        let note = self.dirs.state.join(RESET_NOTE);
++        if note.exists() {
++            return;
++        }
++        match self.archive.reset_direct_history_starts() {
++            Ok(count) => {
++                log::info!("one-to-one chats whose history start was forgotten: {count}");
++                if let Err(error) = std::fs::write(&note, "1") {
++                    log::warn!("could not note the history start reset: {error}");
++                }
++            }
++            Err(error) => log::warn!("could not forget history start marks: {error}"),
++        }
++    }
++}
++
++/// The kind of id a request or an answer names, for the log: never the id.
++pub(super) fn id_kind(id: &str) -> &'static str {
++    match id.rsplit_once('@').map(|(_, server)| server) {
++        Some("lid") => "privacy",
++        Some("s.whatsapp.net") => "phone-number",
++        Some("g.us") => "group",
++        _ => "other",
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    const LID: &str = "987654321012345";
++    const PN: &str = "15550003333";
++
++    #[test]
++    fn a_number_with_a_known_privacy_id_is_asked_under_it() {
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        let pn: Jid = format!("{PN}@s.whatsapp.net").parse().unwrap();
++        assert_eq!(worker.history_lid(&pn), None, "no pair known yet");
++        worker.lid_to_pn.insert(LID.into(), PN.into());
++        assert_eq!(
++            worker.history_lid(&pn).map(|jid| jid.to_string()),
++            Some(format!("{LID}@lid"))
++        );
++        let group: Jid = "120363000000000000@g.us".parse().unwrap();
++        assert_eq!(worker.history_lid(&group), None, "a group keeps its id");
++    }
++
++    #[test]
++    fn the_log_names_the_kind_of_id_only() {
++        assert_eq!(id_kind(&format!("{LID}@lid")), "privacy");
++        assert_eq!(id_kind(&format!("{PN}@s.whatsapp.net")), "phone-number");
++        assert_eq!(id_kind("120363000000000000@g.us"), "group");
++        assert_eq!(id_kind("status@broadcast"), "other");
++        assert_eq!(id_kind("nonsense"), "other");
++    }
++}

@@ -1,0 +1,182 @@
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index bf48bc02..6322cbbf 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -1384,6 +1384,7 @@ pub async fn run(
+         forward_queue: None,
+     };
+     worker.load_state();
++    crate::kept_revokes::load(&worker.archive);
+     worker.backfill();
+     worker.backfill_lottie_stickers();
+     worker.backfill_extended_polls();
+@@ -5724,6 +5725,13 @@ impl Worker {
+             match protocol.r#type {
+                 Some(Type::REVOKE) => {
+                     let old = self.archive.message(&chat, &target).ok().flatten();
++                    // Patched build: keep what others delete for everyone.
++                    if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
++                        self.edits.remove(&(chat.clone(), target.clone()));
++                        crate::kept_revokes::remember(&self.archive, &chat, &target);
++                        self.emit_message(&chat, &target);
++                        return;
++                    }
+                     // A late answer to an edit sent from here must not
+                     // replace what the phone did since.
+                     self.edits.remove(&(chat.clone(), target.clone()));
+@@ -7265,6 +7273,12 @@ impl Worker {
+                 );
+             }
+             for revoked in chat.revoked {
++                // Patched build: keep what others delete for everyone.
++                let old = self.archive.message(&id, &revoked).ok().flatten();
++                if old.as_ref().is_some_and(crate::kept_revokes::keeps) {
++                    crate::kept_revokes::remember(&self.archive, &id, &revoked);
++                    continue;
++                }
+                 if self
+                     .archive
+                     .message(&id, &revoked)
+diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
+new file mode 100644
+index 00000000..9be23bf7
+--- /dev/null
++++ b/src/kept_revokes.rs
+@@ -0,0 +1,68 @@
++//! Patched build: messages others delete for everyone stay in the archive as
++//! they arrived, marked "deleted" in their footer.
++//!
++//! The archive's meta table remembers which ones, one `chat\tid` per line, so
++//! the mark survives restarts. The set is process-wide: the backend fills it
++//! and the conversation reads it while drawing footers.
++
++use std::collections::HashSet;
++use std::sync::{Mutex, OnceLock, PoisonError};
++
++use crate::archive::Archive;
++use crate::model::{Content, Message};
++
++const META_KEY: &str = "fork_kept_revokes";
++
++fn kept() -> &'static Mutex<HashSet<String>> {
++    static KEPT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
++    KEPT.get_or_init(Default::default)
++}
++
++fn line(chat: &str, id: &str) -> String {
++    format!("{chat}\t{id}")
++}
++
++/// Whether a revoke for everyone leaves this message as it is: someone
++/// else's message with something still to show. Our own deletions, from here
++/// or the phone, still clear our copy.
++pub fn keeps(old: &Message) -> bool {
++    !old.from_me && !matches!(old.content, Content::Revoked | Content::PhoneOnly { .. })
++}
++
++/// Restores the marks this archive kept, when the backend starts.
++pub fn load(archive: &Archive) {
++    let Ok(Some(stored)) = archive.meta(META_KEY) else {
++        return;
++    };
++    let mut kept = kept().lock().unwrap_or_else(PoisonError::into_inner);
++    kept.extend(stored.lines().map(str::to_owned));
++}
++
++/// Marks a message its sender deleted for everyone and saves the mark.
++pub fn remember(archive: &Archive, chat: &str, id: &str) {
++    let line = line(chat, id);
++    kept()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .insert(line.clone());
++    let stored = archive.meta(META_KEY).ok().flatten().unwrap_or_default();
++    if stored.lines().any(|kept| kept == line) {
++        return;
++    }
++    let value = if stored.is_empty() {
++        line
++    } else {
++        format!("{stored}\n{line}")
++    };
++    if let Err(error) = archive.set_meta(META_KEY, &value) {
++        log::warn!("could not save a kept deletion: {error}");
++    }
++}
++
++/// Whether the sender deleted this message for everyone after it arrived.
++pub fn contains(chat: &str, id: &str) -> bool {
++    kept()
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++        .contains(&line(chat, id))
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 5387a4ab..f9baef0d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -33,6 +33,7 @@ pub mod i18n;
+ pub mod image_cache;
+ pub mod image_preview;
+ pub mod ime;
++pub mod kept_revokes;
+ pub mod lottie;
+ #[cfg(target_os = "macos")]
+ pub mod macos;
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 89522fcb..0e7cbefe 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -6852,6 +6852,18 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+         .x
+ }
+ 
++/// Patched build: the footer's word, "deleted" on a message its sender deleted
++/// for everyone that stays here, and "edited" as upstream.
++fn footer_note(message: &Message) -> Option<&'static str> {
++    let deleted = crate::kept_revokes::contains(&message.chat, &message.id);
++    match (deleted, message.edited) {
++        (true, true) => Some("deleted · edited"),
++        (true, false) => Some("deleted"),
++        (false, true) => Some("edited"),
++        (false, false) => None,
++    }
++}
++
+ /// Width of the message footer, including the room its marks take.
+ fn footer_width(
+     ui: &egui::Ui,
+@@ -6862,10 +6874,10 @@ fn footer_width(
+ ) -> f32 {
+     let font = theme::regular(11.0);
+     let time = clock_width(ui, message);
+-    let edited = if message.edited {
++    let edited = if let Some(note) = footer_note(message) {
+         ui.painter()
+             .layout_no_wrap(
+-                crate::i18n::gettext(locale, "edited").into_owned(),
++                crate::i18n::gettext(locale, note).into_owned(),
+                 font,
+                 Color32::WHITE,
+             )
+@@ -7125,11 +7137,17 @@ fn footer(
+         font.clone(),
+         palette.secondary,
+     );
+-    let edited = message.edited.then(|| {
++    let edited = footer_note(message).map(|note| {
++        // A kept deletion reads in the danger colour, so it stands out.
++        let color = if note == "edited" {
++            palette.dim
++        } else {
++            palette.danger
++        };
+         ui.painter().layout_no_wrap(
+-            crate::i18n::gettext(view.locale, "edited").into_owned(),
++            crate::i18n::gettext(view.locale, note).into_owned(),
+             font,
+-            palette.dim,
++            color,
+         )
+     });
+     // A red dot alone does not say what went wrong or what to do. The word
