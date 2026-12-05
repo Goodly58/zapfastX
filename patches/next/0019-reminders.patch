@@ -1,0 +1,742 @@
+diff --git a/src/app.rs b/src/app.rs
+index c0176845..1fa4bc62 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -4243,6 +4243,7 @@ impl App {
+                 }
+             }
+             Event::Incoming { chat, message } => self.maybe_notify(&chat, &message),
++            Event::Reminder(item) => self.notify_reminder(item),
+             Event::Picked {
+                 chat,
+                 paths,
+@@ -6950,6 +6951,81 @@ impl App {
+         self.backend.send(Command::CancelScheduled(id));
+     }
+ 
++    /// Patched build: reminds about `message` of `chat` at `at`, keeping the
++    /// start of the message for the notification.
++    fn remind(&mut self, chat: ChatId, message: String, at: i64) {
++        let preview = self
++            .conversations
++            .get(&chat)
++            .and_then(|conversation| conversation.message(&message))
++            .map(|found| {
++                crate::markup::plain(&found.summary_in(self.locale), &self.mention_list(found))
++            })
++            .unwrap_or_default();
++        let item = crate::reminders::Reminder::new(chat, message, &preview, at);
++        crate::reminders::show(&self.account().id, item.clone());
++        self.toast(format!(
++            "Reminder set for {}",
++            crate::scheduled::when_label(at)
++        ));
++        self.backend.send(Command::AddReminder(item));
++    }
++
++    /// Patched build: a reminder came due. It always notifies, whatever the
++    /// chat's or the account's notification settings, since it was asked
++    /// for, and its click opens the message. The app lock, hidden
++    /// notification content and a locked chat keep the chat and the text
++    /// off the desktop, as they do for messages.
++    fn notify_reminder(&mut self, item: crate::reminders::Reminder) {
++        if self.closing.is_some() {
++            return;
++        }
++        let chat = self.chat(&item.chat);
++        let is_group = chat.is_some_and(Chat::is_group);
++        let private = self.app_lock.is_locked()
++            || !self.settings.notification_content
++            || chat.is_none_or(|chat| chat.locked);
++        let name = chat.map(|chat| self.chat_title(chat)).unwrap_or_default();
++        let (title, body, picture) = if private {
++            (
++                "Reminder".to_owned(),
++                "Open ZapFast to see it.".to_owned(),
++                None,
++            )
++        } else {
++            let body = if item.preview.is_empty() {
++                "A message".to_owned()
++            } else {
++                item.preview.clone()
++            };
++            let picture = self
++                .avatar(&item.chat)
++                .or_else(|| self.cached_avatar(&item.chat));
++            (format!("Reminder: {name}"), body, picture)
++        };
++        if !self.window_hidden && !self.events_hidden {
++            self.toast(title.clone());
++        }
++        let sound = notification_sound(&self.settings, None, is_group, false);
++        let waker = self.waker.clone();
++        self.notifications.show(
++            self.locale,
++            title,
++            body,
++            picture,
++            sound,
++            crate::notify::NotificationTarget {
++                account: self.account().id.clone(),
++                chat: item.chat,
++                message: Some(item.message),
++            },
++            std::sync::Arc::clone(&self.notification_opens),
++            move || waker.wake(),
++            false,
++        );
++        self.wants_attention = true;
++    }
++
+     /// Snapshots selected mentions before the view queues an attachment send.
+     pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
+         self.composer_mentions.clone()
+@@ -8495,6 +8571,11 @@ impl App {
+                     shown.state = LinkPreviewState::Dismissed;
+                 }
+             }
++            Action::Remind { chat, message, at } => self.remind(chat, message, at),
++            Action::CancelReminder(id) => {
++                crate::reminders::hide(id);
++                self.backend.send(Command::CancelReminder(id));
++            }
+             Action::SetStar {
+                 chat,
+                 message,
+@@ -21079,6 +21160,79 @@ mod tests {
+         assert!(reported().is_empty());
+     }
+ 
++    /// Patched build: a reminder is listed at once and saved by the backend
++    /// with the start of its message; when it comes due it notifies with the
++    /// chat and that text, and a locked chat's names neither.
++    #[test]
++    fn a_reminder_is_saved_and_notifies_when_due() {
++        let mut app = app();
++        let (backend, mut commands) = Backend::recording();
++        app.backend = backend;
++        let ctx = egui::Context::default();
++        let chat = "15550000301@s.whatsapp.net";
++        app.chats = vec![Chat::new(chat.into(), "Ada Lovelace".into())];
++        app.conversations
++            .entry(chat.into())
++            .or_default()
++            .messages
++            .push(Message {
++                id: "REMIND-1".into(),
++                chat: chat.into(),
++                sender: chat.into(),
++                sender_name: None,
++                from_me: false,
++                timestamp: crate::util::now(),
++                content: crate::model::Content::text("the engine is ready"),
++                status: crate::model::Delivery::None,
++                delivered_at: None,
++                read_at: None,
++                quoted: None,
++                reactions: Vec::new(),
++                history_order: None,
++                edited: false,
++                mentions: Vec::new(),
++                forwarded: false,
++                thumbnail: None,
++            });
++        app.apply(
++            Action::Remind {
++                chat: chat.into(),
++                message: "REMIND-1".into(),
++                at: 1_900_000_000,
++            },
++            &ctx,
++        );
++        let saved = std::iter::from_fn(|| commands.try_recv().ok())
++            .find_map(|command| match command {
++                Command::AddReminder(item) => Some(item),
++                _ => None,
++            })
++            .expect("the backend saves it");
++        assert_eq!(saved.preview, "the engine is ready");
++        assert_eq!(
++            crate::reminders::for_chat(&app.account().id, chat),
++            std::slice::from_ref(&saved)
++        );
++
++        app.apply_backend_event(Event::Reminder(saved.clone()), true);
++        let shown = app.notifications.shown.last().expect("it notifies");
++        assert_eq!(shown.title, "Reminder: Ada Lovelace");
++        assert_eq!(shown.body, "the engine is ready");
++
++        app.chats[0].locked = true;
++        app.apply_backend_event(Event::Reminder(saved.clone()), true);
++        let shown = app.notifications.shown.last().expect("it notifies");
++        assert_eq!(shown.title, "Reminder");
++        assert!(!shown.body.contains("engine"));
++
++        app.apply(Action::CancelReminder(saved.id), &ctx);
++        assert!(crate::reminders::for_chat(&app.account().id, chat).is_empty());
++        assert!(
++            std::iter::from_fn(|| commands.try_recv().ok())
++                .any(|command| matches!(command, Command::CancelReminder(id) if id == saved.id))
++        );
++    }
++
+     /// Patched build: ghost mode never says we are typing.
+     #[test]
+     fn ghost_mode_sends_no_typing_indicator() {
+diff --git a/src/backend.rs b/src/backend.rs
+index 3936c45b..f454f4fa 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -248,6 +248,10 @@ pub enum Command {
+     ScheduleKept(u64, Result<Vec<(usize, PathBuf)>, String>),
+     /// Patched build: drops a queued message.
+     CancelScheduled(u64),
++    /// Patched build: saves a reminder about a message.
++    AddReminder(crate::reminders::Reminder),
++    /// Patched build: drops a reminder.
++    CancelReminder(u64),
+     SendLocation {
+         chat: ChatId,
+         latitude: f64,
+@@ -1425,6 +1429,8 @@ pub enum Event {
+         chat: ChatId,
+         message: Box<Message>,
+     },
++    /// Patched build: a reminder about a message came due.
++    Reminder(crate::reminders::Reminder),
+     Contacts(Vec<Contact>),
+     /// Message search results with their query, newest first.
+     SearchHits {
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index c1e0fe05..69f04395 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -1395,6 +1395,7 @@ pub async fn run(
+     crate::kept_revokes::load(&worker.archive);
+     crate::kept_edits::load(&worker.archive);
+     crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
++    crate::reminders::load(&worker.archive, &worker.dirs.id);
+     worker.backfill();
+     worker.backfill_lottie_stickers();
+     worker.backfill_extended_polls();
+@@ -1505,6 +1506,13 @@ pub async fn run(
+                         worker.send_scheduled(item).await;
+                     }
+                 }
++                // Patched build: hand the window the reminders that came due,
++                // once private content may show.
++                if worker.privacy_ready {
++                    for item in crate::reminders::take_due(&worker.archive, crate::util::now()) {
++                        worker.emit(Event::Reminder(item));
++                    }
++                }
+                 // Patched build: once a day, clean up media downloaded more
+                 // than three months ago, when Settings asks for it.
+                 let media = worker.dirs.media_cache_dir();
+@@ -5292,6 +5300,7 @@ impl Worker {
+         let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
+         // Patched build: the unlinked account's scheduled messages go too.
+         crate::scheduled::forget(&self.dirs.id, &self.dirs.state);
++        crate::reminders::forget(&self.dirs.id);
+         self.emit(Event::Chats(Vec::new()));
+         self.emit_labels();
+         self.emit(Event::Drafts(Vec::new()));
+@@ -8012,6 +8021,24 @@ impl Worker {
+                     self.emit(Event::Error(format!("Could not cancel the scheduled message: {error}")));
+                 }
+             }
++            Command::AddReminder(item) => {
++                let id = item.id;
++                if let Err(error) = crate::reminders::add(&self.archive, &self.dirs.id, item) {
++                    crate::reminders::hide(id);
++                    self.emit(Event::Error(format!(
++                        "Could not save the reminder: {error}"
++                    )));
++                }
++            }
++            Command::CancelReminder(id) => {
++                if let Err(error) = crate::reminders::cancel(&self.archive, id) {
++                    // Still saved, so it is listed again.
++                    crate::reminders::load(&self.archive, &self.dirs.id);
++                    self.emit(Event::Error(format!(
++                        "Could not cancel the reminder: {error}"
++                    )));
++                }
++            }
+             Command::SendLocation {
+                 chat,
+                 latitude,
+diff --git a/src/lib.rs b/src/lib.rs
+index d134b4f4..3e54e89f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -53,6 +53,7 @@ pub mod paths;
+ pub mod privacy;
+ pub mod proxy;
+ pub mod qr;
++pub mod reminders;
+ pub mod safety;
+ pub mod scheduled;
+ pub mod settings;
+diff --git a/src/model.rs b/src/model.rs
+index 93e4f601..cc2e9b79 100644
+--- a/src/model.rs
++++ b/src/model.rs
+@@ -3172,6 +3172,14 @@ pub enum Action {
+         chat: ChatId,
+         id: String,
+     },
++    /// Patched build: reminds about one message at `at`, from its menu.
++    Remind {
++        chat: ChatId,
++        message: String,
++        at: i64,
++    },
++    /// Patched build: drops a reminder.
++    CancelReminder(u64),
+     /// Stars or unstars one message from its bubble's menu.
+     SetStar {
+         chat: ChatId,
+diff --git a/src/reminders.rs b/src/reminders.rs
+new file mode 100644
+index 00000000..478d88d9
+--- /dev/null
++++ b/src/reminders.rs
+@@ -0,0 +1,244 @@
++//! Patched build: reminders about messages.
++//!
++//! Right-click a message, **Remind me**, and pick when. Each account's
++//! backend keeps its reminders in the archive's meta table, so they survive
++//! restarts, and hands the due ones to the window on its five-second tick,
++//! which shows a notification that opens the message. A reminder that came
++//! due while ZapFast was closed shows once it starts again. The list is also
++//! kept process-wide, so the chat lists its reminders without asking the
++//! backend.
++
++use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
++
++use serde::{Deserialize, Serialize};
++
++use crate::archive::Archive;
++use crate::model::{AccountId, ChatId};
++
++const META_KEY: &str = "fork_reminders";
++
++/// How much of the message a reminder keeps, for its notification and the
++/// chat's list.
++const PREVIEW_CHARS: usize = 120;
++
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Reminder {
++    /// Unique for the life of the list.
++    pub id: u64,
++    pub chat: ChatId,
++    /// The message the reminder opens.
++    pub message: String,
++    /// The start of the message, as the chat list summarizes it.
++    pub preview: String,
++    /// When to remind, in Unix seconds.
++    pub at: i64,
++}
++
++impl Reminder {
++    pub fn new(chat: ChatId, message: String, preview: &str, at: i64) -> Self {
++        let id = std::time::SystemTime::now()
++            .duration_since(std::time::UNIX_EPOCH)
++            .map_or(0, |elapsed| elapsed.as_nanos() as u64);
++        let line = preview.lines().next().unwrap_or_default().trim();
++        let mut preview: String = line.chars().take(PREVIEW_CHARS).collect();
++        if line.chars().count() > PREVIEW_CHARS {
++            preview.push('…');
++        }
++        Self {
++            id,
++            chat,
++            message,
++            preview,
++            at,
++        }
++    }
++}
++
++/// Every account's waiting reminders, with the account each belongs to, as
++/// two accounts can share a chat.
++fn shown() -> MutexGuard<'static, Vec<(AccountId, Reminder)>> {
++    static SHOWN: OnceLock<Mutex<Vec<(AccountId, Reminder)>>> = OnceLock::new();
++    SHOWN
++        .get_or_init(Default::default)
++        .lock()
++        .unwrap_or_else(PoisonError::into_inner)
++}
++
++/// The saved list. A list that cannot be read is an error, not an empty one,
++/// so nothing overwrites it.
++fn stored(archive: &Archive) -> Result<Vec<Reminder>, String> {
++    match archive.meta(META_KEY) {
++        Ok(Some(json)) => serde_json::from_str(&json)
++            .map_err(|error| format!("could not read the reminders: {error}")),
++        Ok(None) => Ok(Vec::new()),
++        Err(error) => Err(format!("could not read the reminders: {error}")),
++    }
++}
++
++fn store(archive: &Archive, list: &[Reminder]) -> Result<(), String> {
++    let json = serde_json::to_string(list)
++        .map_err(|error| format!("could not encode the reminders: {error}"))?;
++    archive
++        .set_meta(META_KEY, &json)
++        .map_err(|error| format!("could not save the reminders: {error}"))
++}
++
++/// Lists this archive's reminders, when the backend starts.
++pub fn load(archive: &Archive, account: &AccountId) {
++    match stored(archive) {
++        Ok(list) => {
++            shown().retain(|(owner, _)| owner != account);
++            for item in list {
++                show(account, item);
++            }
++        }
++        Err(error) => log::warn!("{error}"),
++    }
++}
++
++/// Forgets an unlinked account's reminders; its archive, which held them,
++/// is cleared with it.
++pub fn forget(account: &AccountId) {
++    shown().retain(|(owner, _)| owner != account);
++}
++
++/// Lists a reminder at once, before the backend saves it.
++pub fn show(account: &AccountId, item: Reminder) {
++    let mut shown = shown();
++    match shown.iter_mut().find(|(_, known)| known.id == item.id) {
++        Some((_, known)) => *known = item,
++        None => shown.push((account.clone(), item)),
++    }
++}
++
++/// Takes a reminder off the list at once.
++pub fn hide(id: u64) {
++    shown().retain(|(_, item)| item.id != id);
++}
++
++/// Saves a reminder, and lists it.
++pub fn add(archive: &Archive, account: &AccountId, item: Reminder) -> Result<(), String> {
++    let mut list = stored(archive)?;
++    if !list.iter().any(|known| known.id == item.id) {
++        list.push(item.clone());
++        store(archive, &list)?;
++    }
++    show(account, item);
++    Ok(())
++}
++
++/// Drops a reminder.
++pub fn cancel(archive: &Archive, id: u64) -> Result<(), String> {
++    let mut list = stored(archive)?;
++    let before = list.len();
++    list.retain(|item| item.id != id);
++    if list.len() != before {
++        store(archive, &list)?;
++    }
++    hide(id);
++    Ok(())
++}
++
++/// Takes the reminders due by `now` off the list, oldest first. Nothing is
++/// due while the list cannot be read, or saved without them, so none shows
++/// twice.
++pub fn take_due(archive: &Archive, now: i64) -> Vec<Reminder> {
++    let list = match stored(archive) {
++        Ok(list) => list,
++        Err(error) => {
++            log::warn!("{error}; the reminders wait");
++            return Vec::new();
++        }
++    };
++    if !list.iter().any(|item| item.at <= now) {
++        return Vec::new();
++    }
++    let (mut due, rest): (Vec<_>, Vec<_>) = list.into_iter().partition(|item| item.at <= now);
++    if let Err(error) = store(archive, &rest) {
++        log::warn!("{error}; the due reminders wait");
++        return Vec::new();
++    }
++    for item in &due {
++        hide(item.id);
++    }
++    due.sort_by_key(|item| item.at);
++    due
++}
++
++/// The reminders `account` has waiting in `chat`, soonest first.
++pub fn for_chat(account: &AccountId, chat: &str) -> Vec<Reminder> {
++    let mut items: Vec<_> = shown()
++        .iter()
++        .filter(|(owner, item)| owner == account && item.chat == chat)
++        .map(|(_, item)| item.clone())
++        .collect();
++    items.sort_by_key(|item| item.at);
++    items
++}
++
++/// The soonest reminder `account` has waiting about `message` in `chat`.
++pub fn for_message(account: &AccountId, chat: &str, message: &str) -> Option<Reminder> {
++    for_chat(account, chat)
++        .into_iter()
++        .find(|item| item.message == message)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// An account no other test uses, one per test, since the shown list is
++    /// process-wide and a restart forgets a whole account's: the worker's
++    /// fixtures are "1".
++    fn me(test: &str) -> AccountId {
++        AccountId(format!("reminder-tests-{test}"))
++    }
++
++    fn reminder(chat: &str, message: &str, at: i64) -> Reminder {
++        Reminder::new(chat.into(), message.into(), "see you at five", at)
++    }
++
++    #[test]
++    fn a_due_reminder_is_taken_once_and_a_later_one_waits() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "15550000101@s.whatsapp.net";
++        let soon = reminder(chat, "SOON", 100);
++        let mut later = reminder(chat, "LATER", 200);
++        later.id = soon.id + 1;
++        add(&archive, &me("due"), later.clone()).unwrap();
++        add(&archive, &me("due"), soon.clone()).unwrap();
++        assert_eq!(for_chat(&me("due"), chat), [soon.clone(), later.clone()]);
++        assert_eq!(take_due(&archive, 150), [soon]);
++        assert!(take_due(&archive, 150).is_empty(), "not shown twice");
++        assert_eq!(for_chat(&me("due"), chat), std::slice::from_ref(&later));
++        assert_eq!(
++            for_message(&me("due"), chat, "LATER").map(|item| item.id),
++            Some(later.id)
++        );
++        cancel(&archive, later.id).unwrap();
++        assert!(take_due(&archive, 1_000).is_empty());
++        assert!(for_chat(&me("due"), chat).is_empty());
++    }
++
++    #[test]
++    fn reminders_survive_a_restart() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "15550000102@s.whatsapp.net";
++        let item = reminder(chat, "KEPT", 500);
++        add(&archive, &me("restart"), item.clone()).unwrap();
++        forget(&me("restart"));
++        assert!(for_chat(&me("restart"), chat).is_empty());
++        load(&archive, &me("restart"));
++        assert_eq!(for_chat(&me("restart"), chat), std::slice::from_ref(&item));
++        cancel(&archive, item.id).unwrap();
++    }
++
++    #[test]
++    fn a_long_message_keeps_its_first_line_shortened() {
++        let long = format!("{}\nsecond line", "a".repeat(300));
++        let item = Reminder::new("chat".into(), "ID".into(), &long, 0);
++        assert_eq!(item.preview.chars().count(), PREVIEW_CHARS + 1);
++        assert!(item.preview.ends_with('…'));
++        assert!(!item.preview.contains("second"));
++    }
++}
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 02e581dc..894ad462 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -1685,6 +1685,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                 unsent_voice_strip(app, ui, samples);
+             }
+             scheduled_strip(app, ui, &chat.id);
++            reminders_strip(app, ui, &chat.id);
+             if app.editing.is_some() {
+                 edit_strip(app, ui);
+             } else if let Some(reply_id) = app.reply_to.clone() {
+@@ -2669,6 +2670,67 @@ fn scheduled_strip(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+     strip_gap(ui);
+ }
+ 
++/// Patched build: this chat's waiting reminders, soonest first. A click
++/// shows the message; the cross cancels the reminder.
++fn reminders_strip(app: &mut App, ui: &mut egui::Ui, chat: &str) {
++    let items = crate::reminders::for_chat(&app.account().id, chat);
++    if items.is_empty() {
++        return;
++    }
++    let palette = app.palette;
++    widgets::raised(ui, &palette, strip_frame(&palette), |ui| {
++        ui.set_width(ui.available_width());
++        for item in &items {
++            ui.horizontal(|ui| {
++                theme::icon(ui, Icon::Bell, 16.0, palette.accent);
++                theme::text(
++                    ui,
++                    crate::scheduled::when_label(item.at),
++                    theme::semibold(12.5),
++                    palette.accent,
++                );
++                let width = (ui.available_width() - 30.0).max(0.0);
++                let shown = ui
++                    .allocate_ui_with_layout(
++                        vec2(width, 18.0),
++                        Layout::left_to_right(Align::Center),
++                        |ui| {
++                            theme::text(
++                                ui,
++                                item.preview.clone(),
++                                theme::regular(12.5),
++                                palette.secondary,
++                            );
++                        },
++                    )
++                    .response
++                    .interact(Sense::click())
++                    .on_hover_cursor(egui::CursorIcon::PointingHand)
++                    .on_hover_text("Show the message");
++                if shown.clicked() {
++                    app.actions.push(Action::OpenMessage {
++                        chat: chat.to_owned(),
++                        message: item.message.clone(),
++                    });
++                }
++                if theme::icon_button(
++                    ui,
++                    Icon::X,
++                    16.0,
++                    palette.secondary,
++                    palette.text,
++                    "Cancel reminder",
++                )
++                .clicked()
++                {
++                    app.actions.push(Action::CancelReminder(item.id));
++                }
++            });
++        }
++    });
++    strip_gap(ui);
++}
++
+ /// Patched build: a Send-later menu opened anew starts on today.
+ pub(super) fn reset_schedule_day(ctx: &egui::Context) {
+     ctx.data_mut(|data| data.remove::<i64>(egui::Id::new("schedule-day")));
+@@ -2965,6 +3027,8 @@ struct View<'a> {
+     starred: Option<&'a HashSet<String>>,
+     /// Ids of this chat's pinned messages, for the menu and the bubble mark.
+     pins: Option<&'a HashSet<String>>,
++    /// Patched build: this chat's waiting reminders, for the menu.
++    reminders: &'a [crate::reminders::Reminder],
+     /// Active pins of this chat, for the notices in the transcript.
+     pin_notices: &'a [crate::archive::Pinned],
+     reaction: Option<&'a str>,
+@@ -3424,6 +3488,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+     // reader is attached, like the rows' labels, once the list's node exists.
+     let list_label =
+         || crate::a11y::messages_list_label(app.locale, &app.chat_title(chat), chat.is_group());
++    let reminders = crate::reminders::for_chat(&app.account().id, &chat.id);
+     let view = View {
+         palette,
+         locale: app.locale,
+@@ -3450,6 +3515,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+             .map(|(_, message)| message.as_str()),
+         starred: app.stars.get(&chat.id),
+         pins: app.pins.get(&chat.id),
++        reminders: &reminders,
+         pin_notices: app
+             .chat_pins
+             .get(&chat.id)
+@@ -7900,6 +7966,9 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
+         gettext(locale, "Unstar"),
+         gettext(locale, "Pin message"),
+         gettext(locale, "Unpin message"),
++        // Patched build: the reminder entries, at their longest.
++        "Remind me".into(),
++        "Cancel reminder (Tomorrow at 09:00)".into(),
+         gettext(locale, "Forward"),
+         gettext(locale, "Open in the viewer"),
+         gettext(locale, "Select"),
+@@ -7960,6 +8029,7 @@ pub(crate) fn list_menu(
+     let mention_names = |id: &str| app.mention_name(id);
+     let avatars = HashMap::new();
+     let keyboard_navigation = std::cell::Cell::new(false);
++    let reminders = crate::reminders::for_chat(&app.account().id, &message.chat);
+     let view = View {
+         palette: app.palette,
+         locale: app.locale,
+@@ -7994,6 +8064,7 @@ pub(crate) fn list_menu(
+         motion_playing: None,
+         starred: marks.starred.then_some(&stars),
+         pins: app.pins.get(&message.chat),
++        reminders: &reminders,
+         pin_notices: &[],
+     };
+     context_menu(ui, &view, message, MenuOrigin::List, actions);
+@@ -8117,6 +8188,41 @@ fn selection_delete_items(
+     }
+ }
+ 
++/// Patched build: **Remind me**, with when, in a submenu of its own; once a
++/// reminder waits, a way to cancel it instead.
++fn reminder_menu(ui: &mut egui::Ui, view: &View<'_>, message: &Message, actions: &mut Vec<Action>) {
++    let palette = view.palette;
++    if let Some(waiting) = view
++        .reminders
++        .iter()
++        .find(|item| item.message == message.id)
++    {
++        let label = format!(
++            "Cancel reminder ({})",
++            crate::scheduled::when_label(waiting.at)
++        );
++        if widgets::menu_item(ui, &palette, Some(Icon::BellOff), &label) {
++            actions.push(Action::CancelReminder(waiting.id));
++            ui.close();
++        }
++        return;
++    }
++    let presets = crate::scheduled::presets(crate::util::now());
++    let items: Vec<&str> = presets.iter().map(|(label, _)| label.as_str()).collect();
++    widgets::submenu(ui, &palette, Icon::Bell, "Remind me", &items, |ui| {
++        for (label, at) in &presets {
++            if widgets::menu_item(ui, &palette, Some(Icon::Clock), label) {
++                actions.push(Action::Remind {
++                    chat: view.chat.id.clone(),
++                    message: message.id.clone(),
++                    at: *at,
++                });
++                ui.close();
++            }
++        }
++    });
++}
++
+ /// Offers actions supported by the selected message, including private replies for eligible group senders.
+ fn context_menu(
+     ui: &mut egui::Ui,
+@@ -8290,6 +8396,10 @@ fn context_menu(
+             pinned: !pinned,
+         });
+     }
++    // Patched build.
++    if !matches!(message.content, Content::Revoked) {
++        reminder_menu(ui, view, message, actions);
++    }
+     if crate::app::can_select(&message.content)
+         && item(
+             ui,
+@@ -14573,6 +14683,7 @@ END:VCARD"
+             motion_playing: None,
+             starred: None,
+             pins: None,
++            reminders: &[],
+             pin_notices: &[],
+         };
+         check(&view);

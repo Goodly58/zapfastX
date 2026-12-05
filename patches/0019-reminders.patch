@@ -649,7 +649,7 @@ index 46f2856..5d9e865 100644
          pin_notices: app
              .chat_pins
              .get(&chat.id)
-@@ -7663,6 +7729,9 @@
+@@ -7663,7 +7729,10 @@
          gettext(locale, "Unstar"),
          gettext(locale, "Pin message"),
          gettext(locale, "Unpin message"),
@@ -659,6 +659,7 @@ index 46f2856..5d9e865 100644
          gettext(locale, "Forward"),
          gettext(locale, "Open in the viewer"),
          gettext(locale, "Select"),
+         gettext(locale, "Copy text"),
 @@ -7723,6 +7792,7 @@
      let mention_names = |id: &str| app.mention_name(id);
      let avatars = HashMap::new();
