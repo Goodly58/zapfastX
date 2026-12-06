@@ -1,0 +1,459 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 0f9ae99f..16810cbe 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -9212,6 +9212,7 @@ dependencies = [
+  "base64 0.23.1",
+  "cbc",
+  "clap",
++ "diesel",
+  "directories",
+  "eframe",
+  "egui",
+diff --git a/Cargo.toml b/Cargo.toml
+index 566cddb2..6524be91 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -100,6 +100,9 @@ base64 = "0.23"
+ # SQLCipher encrypts the archive; the device store shares the same library.
+ # Bundle OpenSSL so all release platforms use the same encryption provider.
+ rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
++# Patched build: sets up the device store's connections. Already included
++# through the WhatsApp library at this version.
++diesel = { version = "2.4.0", default-features = false, features = ["sqlite"] }
+ keyring-core = "1"
+ getrandom = "0.4"
+ zeroize = "1"
+diff --git a/src/app.rs b/src/app.rs
+index 6615ae72..d18a913b 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -1481,6 +1481,8 @@ impl App {
+         options: AppOptions,
+     ) -> std::io::Result<Self> {
+         crate::proxy::configure(&settings.proxy);
++        // Patched build: read when each account's link starts.
++        crate::hold_until_saved::set(settings.hold_until_saved);
+         let mut roster = AccountRoster::load(&dirs.accounts_file())?;
+         if roster.order.is_empty() {
+             roster = AccountRoster::default();
+@@ -7469,6 +7471,8 @@ impl App {
+     fn save_settings(&mut self) {
+         self.settings_dirty = false;
+         self.last_settings_save = Instant::now();
++        // Patched build: links started from now on follow the switch.
++        crate::hold_until_saved::set(self.settings.hold_until_saved);
+         if let Err(error) = self
+             .settings
+             .save_to(&self.files, &self.dirs.settings_file())
+diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
+index 0f569a5c..10bfa848 100644
+--- a/src/archive/arrivals.rs
++++ b/src/archive/arrivals.rs
+@@ -6,7 +6,9 @@
+ //! or ZapFast quits would be gone for good. Each one is written here first,
+ //! in a file of its own encrypted with the archive's key, and forgotten once
+ //! the archive has committed it. The next start files whatever is left
+-//! (`backend::worker::arrivals`).
++//! (`backend::worker::arrivals`). While messages are held until saved
++//! (`crate::hold_until_saved`), the library confirms them only once they are
++//! written here, so one lost before then comes again from WhatsApp.
+ 
+ use std::ffi::OsString;
+ use std::path::{Path, PathBuf};
+@@ -106,6 +108,14 @@ impl Arrivals {
+         })
+     }
+ 
++    /// Writes each later keep through to the disk before it returns: what
++    /// WhatsApp is then told has arrived survives a power cut too.
++    pub fn sync_fully(&self) -> Result<()> {
++        self.connection()
++            .execute_batch("PRAGMA synchronous = FULL;")?;
++        Ok(())
++    }
++
+     fn connection(&self) -> MutexGuard<'_, Connection> {
+         self.connection
+             .lock()
+@@ -260,6 +270,22 @@ mod tests {
+         assert_eq!(arrivals.count(), 0);
+     }
+ 
++    #[test]
++    fn a_held_store_writes_through() {
++        let arrivals = Arrivals::in_memory();
++        let synchronous = |arrivals: &Arrivals| {
++            arrivals
++                .connection()
++                .query_row("PRAGMA synchronous", [], |row| row.get::<_, i64>(0))
++                .unwrap()
++        };
++        assert_eq!(synchronous(&arrivals), 1, "NORMAL");
++        arrivals.sync_fully().unwrap();
++        assert_eq!(synchronous(&arrivals), 2, "FULL");
++        arrivals.keep(&[kept("a@g.us", "1")]).unwrap();
++        assert_eq!(arrivals.count(), 1);
++    }
++
+     #[test]
+     fn a_message_that_never_files_is_let_go() {
+         let arrivals = Arrivals::in_memory();
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 4f6b2455..bcfb0433 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -3656,7 +3656,12 @@ impl Worker {
+         if let Some(parent) = path.parent() {
+             let _ = std::fs::create_dir_all(parent);
+         }
+-        let store = match device_store::open(self.locale, &path).await {
++        // Patched build: see `arrivals::Hold`.
++        let hold = self
++            .arrivals
++            .store()
++            .filter(|_| crate::hold_until_saved::on());
++        let store = match device_store::open(self.locale, &path, hold.is_some()).await {
+             Ok(store) => store,
+             Err(error) => {
+                 self.set_status(LinkStatus::Failed(
+@@ -3673,6 +3678,10 @@ impl Worker {
+                 abprops::web::ENABLE_WEB_CALLING,
+                 abprops::web::ENABLE_WEB_GROUP_CALLING,
+             ]);
++        let builder = match hold {
++            Some(store) => builder.with_inbound_durability_hook(arrivals::Hold::new(store)),
++            None => builder,
++        };
+         let builder = match crate::proxy::for_whatsapp() {
+             Some(proxy) => {
+                 log::info!("connecting through the proxy {}", proxy.redacted());
+diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
+index 1ae24282..225e5491 100644
+--- a/src/backend/worker/arrivals.rs
++++ b/src/backend/worker/arrivals.rs
+@@ -5,7 +5,8 @@ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+ use serde::{Deserialize, Serialize};
+-use whatsapp_rust::prelude::{Jid, wa};
++use whatsapp_rust::InboundDurabilityHook;
++use whatsapp_rust::prelude::{Client, Jid, wa};
+ use whatsapp_rust::types::events as wa_events;
+ use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
+ use whatsapp_rust::waproto::buffa::Message as _;
+@@ -17,6 +18,12 @@ use crate::archive::arrivals::{Arrivals, Kept, Key};
+ /// anyway: filed before it, attachments cannot download.
+ const LINK_WAIT: Duration = Duration::from_secs(30);
+ 
++/// How often a held batch is tried before it is let through unkept, and the
++/// first wait between tries: a disk that will not take it must not stop
++/// messages from showing.
++const HOLD_TRIES: u32 = 3;
++const HOLD_RETRY: Duration = Duration::from_millis(250);
++
+ #[derive(Default)]
+ pub(super) struct State {
+     store: Option<Arc<Arrivals>>,
+@@ -119,14 +126,8 @@ fn key_of(info: &MessageInfo) -> Key {
+     }
+ }
+ 
+-/// Keeps the messages `event` brings before the worker's queue holds them.
+-/// Called by the protocol's event handler, outside the worker.
+-pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
+-    let wa_events::Event::Messages(batch) = event else {
+-        return;
+-    };
+-    let kept: Vec<Kept> = batch
+-        .messages
++fn kept_of(messages: &[wa_events::InboundMessage]) -> Vec<Kept> {
++    messages
+         .iter()
+         .filter_map(|inbound| {
+             Some(Kept {
+@@ -135,12 +136,73 @@ pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
+                 message: inbound.message.encode_to_vec(),
+             })
+         })
+-        .collect();
++        .collect()
++}
++
++/// Keeps the messages `event` brings before the worker's queue holds them.
++/// Called by the protocol's event handler, outside the worker.
++pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
++    let wa_events::Event::Messages(batch) = event else {
++        return;
++    };
++    let kept = kept_of(&batch.messages);
+     if let Err(error) = store.keep(&kept) {
+         log::warn!("could not keep {} arriving messages: {error:#}", kept.len());
+     }
+ }
+ 
++/// Patched build: keeps each message before the library tells WhatsApp it
++/// has arrived (see `crate::hold_until_saved`). Until then WhatsApp keeps it
++/// and sends it again, so a quit, crash or power cut loses nothing. The
++/// event that follows keeps it again, which changes nothing; the messages
++/// the library does not hold (channels, ones the phone sent again) are kept
++/// by that event alone, as before.
++pub(super) struct Hold {
++    store: Arc<Arrivals>,
++}
++
++impl Hold {
++    pub(super) fn new(store: Arc<Arrivals>) -> Self {
++        if let Err(error) = store.sync_fully() {
++            log::warn!("held messages are kept without writing through: {error:#}");
++        }
++        Self { store }
++    }
++
++    /// Keeps `batch`, trying again a while. One that will not keep is let
++    /// through unkept, to show now rather than at the next start.
++    async fn save(&self, batch: &[wa_events::InboundMessage]) {
++        let kept = Arc::new(kept_of(batch));
++        for attempt in 1..=HOLD_TRIES {
++            let store = Arc::clone(&self.store);
++            let job = Arc::clone(&kept);
++            match tokio::task::spawn_blocking(move || store.keep(&job)).await {
++                Ok(Ok(())) => return,
++                Ok(Err(error)) => {
++                    log::warn!("could not keep {} held messages: {error:#}", kept.len());
++                }
++                Err(error) => log::warn!("keeping {} held messages stopped: {error}", kept.len()),
++            }
++            if attempt < HOLD_TRIES {
++                tokio::time::sleep(HOLD_RETRY * attempt).await;
++            }
++        }
++        log::warn!("let {} held messages through unkept", kept.len());
++    }
++}
++
++#[whatsapp_rust::async_trait]
++impl InboundDurabilityHook for Hold {
++    async fn on_messages(
++        &self,
++        _client: Arc<Client>,
++        batch: &[wa_events::InboundMessage],
++    ) -> anyhow::Result<()> {
++        self.save(batch).await;
++        Ok(())
++    }
++}
++
+ impl Worker {
+     /// Takes the account's kept messages, and reads what an earlier run left
+     /// unfiled. Called before the link starts.
+@@ -327,6 +389,20 @@ mod tests {
+         assert_eq!(store.count(), 0);
+     }
+ 
++    #[tokio::test]
++    async fn a_held_message_is_kept_before_it_is_confirmed() {
++        let store = Arc::new(Arrivals::in_memory());
++        let hold = Hold::new(Arc::clone(&store));
++        let batch = vec![inbound("A1", "one", 1_000), inbound("A2", "two", 1_001)];
++        hold.save(&batch).await;
++        assert_eq!(store.count(), 2);
++        // WhatsApp sends them again after a quit, and each event keeps
++        // them too: still one of each.
++        hold.save(&batch).await;
++        keep(&store, &messages(batch));
++        assert_eq!(store.count(), 2);
++    }
++
+     #[tokio::test]
+     async fn what_an_earlier_run_left_is_filed_once_linked() {
+         let store = Arrivals::in_memory();
+diff --git a/src/backend/worker/device_store.rs b/src/backend/worker/device_store.rs
+index 7b4800da..17b3ac9b 100644
+--- a/src/backend/worker/device_store.rs
++++ b/src/backend/worker/device_store.rs
+@@ -7,11 +7,28 @@
+ use std::path::Path;
+ 
+ use anyhow::{Context, Result};
++use diesel::connection::SimpleConnection as _;
+ use rusqlite::{Connection, OpenFlags};
+-use whatsapp_rust::store::SqliteStore;
++use whatsapp_rust::store::{SqliteDatabase, SqliteDatabaseConfig, SqliteStore};
+ 
+-pub(super) async fn open(locale: crate::i18n::Locale, path: &Path) -> Result<SqliteStore> {
+-    let store = SqliteStore::open(&path.to_string_lossy()).await;
++/// Opens the device store. Patched build: with `held` (see
++/// `crate::hold_until_saved`), messages wait here until ZapFast has saved
++/// them, so what is deleted is overwritten and leaves no trace in the file.
++pub(super) async fn open(
++    locale: crate::i18n::Locale,
++    path: &Path,
++    held: bool,
++) -> Result<SqliteStore> {
++    let mut config = SqliteDatabaseConfig::default();
++    if held {
++        config = config.with_connection_init(|connection| {
++            connection.batch_execute("PRAGMA secure_delete = ON;")?;
++            Ok(())
++        });
++    }
++    let store = SqliteDatabase::open(&path.to_string_lossy(), config)
++        .await
++        .map(|database| database.store(1));
+     let path = path.to_owned();
+     // Also repair after a later migration fails, before returning its error.
+     tokio::task::spawn_blocking(move || preserve_legacy_column(&path))
+@@ -55,7 +72,9 @@ mod tests {
+     async fn library_migration_keeps_legacy_writes_working() {
+         let directory = tempfile::tempdir().unwrap();
+         let path = directory.path().join("session.db");
+-        let store = open(crate::i18n::Locale::default(), &path).await.unwrap();
++        let store = open(crate::i18n::Locale::default(), &path, false)
++            .await
++            .unwrap();
+         let connection = Connection::open(&path).unwrap();
+         // This is the column set used by the old library. All values are fixtures.
+         connection.execute(
+@@ -64,7 +83,9 @@ mod tests {
+         ).unwrap();
+         drop(connection);
+         drop(store);
+-        let _store = open(crate::i18n::Locale::default(), &path).await.unwrap();
++        let _store = open(crate::i18n::Locale::default(), &path, false)
++            .await
++            .unwrap();
+         let connection = Connection::open(&path).unwrap();
+         assert_eq!(
+             connection
+@@ -74,4 +95,34 @@ mod tests {
+             1
+         );
+     }
++
++    /// Patched build: a held message deleted from the device store leaves
++    /// nothing readable in the file, unless the store was opened unheld.
++    #[tokio::test]
++    async fn hold_until_saved_overwrites_what_the_device_store_deletes() {
++        use whatsapp_rust::store::traits::ProtocolStore as _;
++        const MARK: &[u8] = b"held-message-fixture-0123456789";
++        for held in [true, false] {
++            let directory = tempfile::tempdir().unwrap();
++            let path = directory.path().join("session.db");
++            let store = open(crate::i18n::Locale::default(), &path, held)
++                .await
++                .unwrap();
++            store
++                .store_pending_inbound("fixture@s.whatsapp.net", "fixture", "fixture", MARK)
++                .await
++                .unwrap();
++            store
++                .delete_pending_inbound("fixture@s.whatsapp.net", "fixture", "fixture")
++                .await
++                .unwrap();
++            drop(store);
++            let mut bytes = std::fs::read(&path).unwrap();
++            for side in ["session.db-wal", "session.db-journal"] {
++                bytes.extend(std::fs::read(directory.path().join(side)).unwrap_or_default());
++            }
++            let found = bytes.windows(MARK.len()).any(|window| window == MARK);
++            assert_eq!(found, !held, "held: {held}");
++        }
++    }
+ }
+diff --git a/src/hold_until_saved.rs b/src/hold_until_saved.rs
+new file mode 100644
+index 00000000..d88c9ba4
+--- /dev/null
++++ b/src/hold_until_saved.rs
+@@ -0,0 +1,18 @@
++//! Patched build: whether WhatsApp is told a message has arrived only once
++//! ZapFast has saved it. Until then WhatsApp keeps it and sends it again at
++//! the next start, so quitting while messages come in loses none. On by
++//! default. Read when the link starts (`backend::worker::arrivals::Hold`).
++
++use std::sync::atomic::{AtomicBool, Ordering};
++
++static HOLD: AtomicBool = AtomicBool::new(true);
++
++/// Follows Settings → System → Hold messages until saved.
++pub fn set(hold: bool) {
++    HOLD.store(hold, Ordering::Relaxed);
++}
++
++/// Whether the next link holds messages until they are saved.
++pub fn on() -> bool {
++    HOLD.load(Ordering::Relaxed)
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index b4f981bf..84227c46 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -31,6 +31,7 @@ pub mod geo;
+ pub mod group_admin;
+ pub mod group_mentions;
+ pub mod group_reads;
++pub mod hold_until_saved;
+ pub mod i18n;
+ pub mod image_cache;
+ pub mod image_preview;
+diff --git a/src/settings.rs b/src/settings.rs
+index 06ab3e68..e6588eda 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -625,6 +625,9 @@ pub struct Settings {
+     pub ghost_mode: bool,
+     /// Patched build: delete media downloaded more than three months ago.
+     pub clean_old_media: bool,
++    /// Patched build: WhatsApp keeps each new message until ZapFast has
++    /// saved it (see `crate::hold_until_saved`). On by default.
++    pub hold_until_saved: bool,
+ }
+ 
+ impl Default for Settings {
+@@ -688,6 +691,7 @@ impl Default for Settings {
+             screen_privacy: ScreenPrivacy::default(),
+             ghost_mode: false,
+             clean_old_media: false,
++            hold_until_saved: true,
+         }
+     }
+ }
+@@ -1140,6 +1144,17 @@ mod tests {
+         assert!(!off.send_group_receipts);
+     }
+ 
++    /// Patched build: messages are held until saved unless turned off, also
++    /// for settings saved before the switch existed.
++    #[test]
++    fn hold_until_saved_is_on_by_default() {
++        assert!(Settings::default().hold_until_saved);
++        let older: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
++        assert!(older.hold_until_saved);
++        let off: Settings = serde_json::from_str(r#"{"hold_until_saved":false}"#).unwrap();
++        assert!(!off.hold_until_saved);
++    }
++
+     /// Settings written before the font could be chosen draw with the
+     /// platform's; the choice is saved by name.
+     #[test]
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 6c9b096c..68b70f1d 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -794,6 +794,15 @@ fn sections(app: &App) -> Vec<Section> {
+         ),
+         |settings| &mut settings.download_updates_automatically,
+     );
++    // Patched build.
++    system.toggle(
++        translated(locale, "Hold messages until saved"),
++        translated(
++            locale,
++            "WhatsApp keeps each new message until ZapFast has saved it, so quitting while messages come in loses none. Applies from the next start.",
++        ),
++        |settings| &mut settings.hold_until_saved,
++    );
+     let environment = app
+         .settings
+         .proxy
