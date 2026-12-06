@@ -1,0 +1,228 @@
+diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
+index 0f569a5..8099d56 100644
+--- a/src/archive/arrivals.rs
++++ b/src/archive/arrivals.rs
+@@ -1,11 +1,11 @@
+ //! Patched build: incoming messages, kept until the archive has filed them.
+ //!
+-//! The WhatsApp library confirms each message to WhatsApp once it is
+-//! decrypted, then hands it to the worker's queue. WhatsApp never sends a
+-//! confirmed message again, so one still queued when the worker gets stuck
+-//! or ZapFast quits would be gone for good. Each one is written here first,
+-//! in a file of its own encrypted with the archive's key, and forgotten once
+-//! the archive has committed it. The next start files whatever is left
++//! WhatsApp never sends a message again once ZapFast has confirmed it, so
++//! one still queued when the worker gets stuck or ZapFast quits would be
++//! gone for good. Each one is written here first, in a file of its own
++//! encrypted with the archive's key, before the library confirms it
++//! (`backend::worker::arrivals::KeepBeforeAck`), and forgotten once the
++//! archive has committed it. The next start files whatever is left
+ //! (`backend::worker::arrivals`).
+ 
+ use std::ffi::OsString;
+@@ -187,6 +187,14 @@ impl Arrivals {
+         Ok((kept, dropped))
+     }
+ 
++    /// Makes every later write fail, as a full disk would.
++    #[cfg(test)]
++    pub(crate) fn refuse_writes(&self) {
++        self.connection()
++            .execute_batch("DROP TABLE arrivals")
++            .expect("drops");
++    }
++
+     #[cfg(test)]
+     pub(crate) fn count(&self) -> usize {
+         self.connection()
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 83b6e52..0542c19 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -1501,7 +1501,8 @@ struct UiEvents {
+ 
+ impl wa_events::EventHandler for UiEvents {
+     fn handle_event(&self, event: Arc<wa_events::Event>) {
+-        // Patched build: kept before the queue holds it.
++        // Patched build: kept before the queue holds it, unless the
++        // durability hook kept it before it was confirmed.
+         if let Some(store) = &self.arrivals {
+             arrivals::keep(store, &event);
+         }
+@@ -3328,6 +3329,15 @@ impl Worker {
+             None => builder
+                 .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new()),
+         };
++        // Patched build: each incoming batch is kept before WhatsApp is told
++        // it arrived, so quitting during a catch-up leaves the rest for
++        // WhatsApp to send again instead of losing it. See `arrivals`.
++        let builder = match self.arrivals.store() {
++            Some(store) => {
++                builder.with_inbound_durability_hook(arrivals::KeepBeforeAck::new(store))
++            }
++            None => builder,
++        };
+         let bot = builder
+             // WhatsApp reads the linked-device name, version, and icon at pairing.
+             .with_device_props(
+diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
+index 1ae2428..ea39376 100644
+--- a/src/backend/worker/arrivals.rs
++++ b/src/backend/worker/arrivals.rs
+@@ -5,7 +5,8 @@ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+ use serde::{Deserialize, Serialize};
+-use whatsapp_rust::prelude::{Jid, wa};
++use whatsapp_rust::InboundDurabilityHook;
++use whatsapp_rust::prelude::{Client, Jid, wa};
+ use whatsapp_rust::types::events as wa_events;
+ use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
+ use whatsapp_rust::waproto::buffa::Message as _;
+@@ -119,15 +120,9 @@ fn key_of(info: &MessageInfo) -> Key {
+     }
+ }
+ 
+-/// Keeps the messages `event` brings before the worker's queue holds them.
+-/// Called by the protocol's event handler, outside the worker.
+-pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
+-    let wa_events::Event::Messages(batch) = event else {
+-        return;
+-    };
+-    let kept: Vec<Kept> = batch
+-        .messages
+-        .iter()
++fn kept_of<'a>(messages: impl IntoIterator<Item = &'a wa_events::InboundMessage>) -> Vec<Kept> {
++    messages
++        .into_iter()
+         .filter_map(|inbound| {
+             Some(Kept {
+                 key: key_of(&inbound.info),
+@@ -135,12 +130,86 @@ pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
+                 message: inbound.message.encode_to_vec(),
+             })
+         })
+-        .collect();
++        .collect()
++}
++
++/// Keeps the messages `event` brings before the worker's queue holds them.
++/// Called by the protocol's event handler, outside the worker.
++///
++/// A batch [`KeepBeforeAck`] already kept is left alone. What is left are
++/// the messages the library hands over without its durability hook, channel
++/// posts and messages the phone sent again on request, and every message
++/// when the hook is not registered.
++pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
++    let wa_events::Event::Messages(batch) = event else {
++        return;
++    };
++    if batch.hook_committed {
++        return;
++    }
++    let kept = kept_of(batch.iter());
+     if let Err(error) = store.keep(&kept) {
+         log::warn!("could not keep {} arriving messages: {error:#}", kept.len());
+     }
+ }
+ 
++/// Keeps each batch of incoming messages before the library tells WhatsApp
++/// they arrived.
++///
++/// By default the library confirms a message as soon as it has decrypted
++/// it, and WhatsApp then drops it from the queue it holds while ZapFast is
++/// away. A message confirmed but not yet kept was lost when ZapFast quit,
++/// which a long catch-up after a sleep makes likely. Registered as the
++/// library's inbound durability hook, this holds the confirmation until the
++/// batch is in `arrivals.db`. A batch that cannot be kept stays unconfirmed,
++/// and WhatsApp sends it again on the next connection, as it does what a
++/// quit left unconfirmed; one sent again is kept once, since rows are
++/// unique by chat, sender and id.
++pub(super) struct KeepBeforeAck {
++    store: Arc<Arrivals>,
++}
++
++impl KeepBeforeAck {
++    pub(super) fn new(store: Arc<Arrivals>) -> Self {
++        Self { store }
++    }
++}
++
++#[whatsapp_rust::async_trait]
++impl InboundDurabilityHook for KeepBeforeAck {
++    async fn on_messages(
++        &self,
++        _client: Arc<Client>,
++        batch: &[wa_events::InboundMessage],
++    ) -> anyhow::Result<()> {
++        keep_before_ack(&self.store, batch).await
++    }
++}
++
++/// Keeps `batch`, all or none, off the async threads. An error leaves the
++/// whole batch unconfirmed.
++async fn keep_before_ack(
++    store: &Arc<Arrivals>,
++    batch: &[wa_events::InboundMessage],
++) -> anyhow::Result<()> {
++    let kept = kept_of(batch);
++    if kept.is_empty() {
++        return Ok(());
++    }
++    let count = kept.len();
++    let store = Arc::clone(store);
++    let result = tokio::task::spawn_blocking(move || store.keep(&kept))
++        .await
++        .map_err(anyhow::Error::from)
++        .and_then(|written| written);
++    if let Err(error) = &result {
++        log::warn!(
++            "could not keep {count} arriving messages, so WhatsApp sends them again: {error:#}"
++        );
++    }
++    result
++}
++
+ impl Worker {
+     /// Takes the account's kept messages, and reads what an earlier run left
+     /// unfiled. Called before the link starts.
+@@ -364,4 +433,39 @@ mod tests {
+         worker.forget_all_arrivals();
+         assert_eq!(store.count(), 0);
+     }
++
++    #[tokio::test]
++    async fn the_hook_keeps_a_batch_before_it_is_confirmed() {
++        let store = Arc::new(Arrivals::in_memory());
++        let batch = [inbound("A1", "one", 1_000), inbound("A2", "two", 1_001)];
++        keep_before_ack(&store, &batch).await.unwrap();
++        assert_eq!(store.count(), 2);
++        // WhatsApp sends a batch again when its confirmation never left.
++        keep_before_ack(&store, &batch).await.unwrap();
++        assert_eq!(store.count(), 2, "a batch sent again is kept once");
++    }
++
++    #[tokio::test]
++    async fn a_batch_that_cannot_be_kept_is_not_confirmed() {
++        let store = Arc::new(Arrivals::in_memory());
++        store.refuse_writes();
++        let batch = [inbound("A1", "one", 1_000)];
++        assert!(keep_before_ack(&store, &batch).await.is_err());
++    }
++
++    #[test]
++    fn a_batch_the_hook_kept_is_not_kept_again() {
++        let store = Arrivals::in_memory();
++        let committed = wa_events::Event::Messages(
++            wa_events::MessageBatch::builder()
++                .messages(vec![inbound("A1", "one", 1_000)].into())
++                .origin(wa_events::BatchOrigin::Live)
++                .hook_committed(true)
++                .build(),
++        );
++        keep(&store, &committed);
++        assert_eq!(store.count(), 0, "the hook kept it already");
++        keep(&store, &messages(vec![inbound("A2", "two", 1_001)]));
++        assert_eq!(store.count(), 1, "one the hook did not see is kept here");
++    }
+ }
