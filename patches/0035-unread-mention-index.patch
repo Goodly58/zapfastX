@@ -1,0 +1,468 @@
+diff --git a/src/archive.rs b/src/archive.rs
+index f723d27a..73a1eb1d 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -238,6 +238,33 @@
+                     c.info_locked, c.group_admin, c.group_description, c.voice_speed,
+                     c.group_settings";
+ 
++/// Patched build: see `Archive::unread_mention`. Both follow the columns
++/// `MIGRATIONS` adds, so they are made after it.
++const UNREAD_MENTION_INDEXES: &str = "
++CREATE INDEX IF NOT EXISTS messages_incoming ON messages (chat, from_me, timestamp, id);
++CREATE INDEX IF NOT EXISTS messages_mentioning ON messages (chat, timestamp)
++    WHERE mentions <> '[]' AND from_me = 0;
++";
++
++/// The second of a chat's `?2 + 1`th newest incoming message, from the index
++/// alone.
++const UNREAD_WINDOW_START: &str = "SELECT timestamp FROM messages INDEXED BY messages_incoming
++     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
++     ORDER BY timestamp DESC LIMIT 1 OFFSET ?2";
++
++/// How many of a chat's incoming messages are newer than second `?2`.
++const UNREAD_NEWER_THAN: &str = "SELECT COUNT(*) FROM messages INDEXED BY messages_incoming
++     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%' AND timestamp > ?2";
++
++/// A chat's incoming messages from second `?2` on that mention someone,
++/// oldest first.
++const UNREAD_MENTIONING: &str = "SELECT id, mentions, timestamp,
++            COALESCE(history_order, 9223372036854775807), rowid
++     FROM messages INDEXED BY messages_mentioning
++     WHERE chat = ?1 AND from_me = 0 AND mentions <> '[]'
++       AND id NOT LIKE 'zapfast-timer-%' AND timestamp >= ?2
++     ORDER BY timestamp, 4, rowid";
++
+ /// Adds columns introduced after the initial schema when missing.
+ const MIGRATIONS: &[(&str, &str, &str)] = &[
+     ("message_removals", "account", "TEXT NOT NULL DEFAULT ''"),
+@@ -602,6 +629,8 @@
+             }
+         }
+         connection.execute_batch(broadcast_lists::INDEX)?;
++        // Patched build: see `unread_mention`.
++        connection.execute_batch(UNREAD_MENTION_INDEXES)?;
+         favorites::adopt_local_marks(&connection)?;
+         Self::prune_receipts(&connection)?;
+         Ok(Self { connection })
+@@ -2572,6 +2601,13 @@
+ 
+     /// The oldest of a chat's `unread` newest incoming messages that mentions
+     /// us (under any id in `ours`) or everyone.
++    ///
++    /// Patched build: this runs for every message a group gets. Reading all
++    /// of a group's unread messages each time made a long catch-up crawl, as
++    /// each row is a page to find and decrypt. The unread window's oldest
++    /// second is now counted out on `messages_incoming`, without reading the
++    /// messages, and only those that mention someone are read, through
++    /// `messages_mentioning`.
+     pub fn unread_mention(&self, chat: &str, unread: u32, ours: &[&str]) -> Result<Option<String>> {
+         if unread == 0 {
+             return Ok(None);
+@@ -2578,17 +2614,50 @@
+         }
+-        let mut statement = self.connection.prepare(
+-            "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
+-             AND id NOT LIKE 'zapfast-timer-%'
+-             ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
+-                      rowid DESC
+-             LIMIT ?2",
+-        )?;
+-        let rows = statement.query_map(params![chat, unread], |row| {
+-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
++        let oldest_second: Option<i64> = self
++            .connection
++            .prepare_cached(UNREAD_WINDOW_START)?
++            .query_row(params![chat, unread - 1], |row| row.get(0))
++            .optional()?;
++        // Of the window's messages in its oldest second, the newest `room`.
++        let mut room_at_start = None;
++        if let Some(second) = oldest_second {
++            let newer: u32 = self
++                .connection
++                .prepare_cached(UNREAD_NEWER_THAN)?
++                .query_row(params![chat, second], |row| row.get(0))?;
++            let room = unread.saturating_sub(newer);
++            let positions = self
++                .connection
++                .prepare_cached(
++                    "SELECT COALESCE(history_order, 9223372036854775807), rowid FROM messages
++                     WHERE chat = ?1 AND from_me = 0 AND id NOT LIKE 'zapfast-timer-%'
++                       AND timestamp = ?2
++                     ORDER BY 1 DESC, 2 DESC LIMIT ?3",
++                )?
++                .query_map(params![chat, second, room], |row| {
++                    Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
++                })?
++                .collect::<Result<std::collections::HashSet<_>>>()?;
++            room_at_start = Some(positions);
++        }
++        let from = oldest_second.unwrap_or(i64::MIN);
++        let mut statement = self.connection.prepare_cached(UNREAD_MENTIONING)?;
++        let rows = statement.query_map(params![chat, from], |row| {
++            Ok((
++                row.get::<_, String>(0)?,
++                row.get::<_, String>(1)?,
++                row.get::<_, i64>(2)?,
++                (row.get::<_, i64>(3)?, row.get::<_, i64>(4)?),
++            ))
+         })?;
+-        let mut oldest = None;
+         for row in rows {
+-            let (id, mentions) = row?;
++            let (id, mentions, timestamp, position) = row?;
++            if Some(timestamp) == oldest_second
++                && !room_at_start
++                    .as_ref()
++                    .is_some_and(|room| room.contains(&position))
++            {
++                continue;
++            }
+             let mentions: Vec<crate::model::MentionRef> =
+                 serde_json::from_str(&mentions).unwrap_or_default();
+             if mentions
+@@ -2595,10 +2664,10 @@
+                 .iter()
+                 .any(|mention| crate::mentions::names_us(mention, ours))
+             {
+-                oldest = Some(id);
++                return Ok(Some(id));
+             }
+         }
+-        Ok(oldest)
++        Ok(None)
+     }
+ 
+     pub fn message(&self, chat: &str, id: &str) -> Result<Option<Message>> {
+@@ -6064,6 +6133,119 @@
+         assert_eq!(reread.content, updated.content);
+     }
+ 
++    /// Patched build: what `unread_mention` found before it used the
++    /// indexes, reading every one of the window's messages.
++    fn unread_mention_by_reading(
++        archive: &Archive,
++        chat: &str,
++        unread: u32,
++        ours: &[&str],
++    ) -> Option<String> {
++        let mut statement = archive
++            .connection
++            .prepare(
++                "SELECT id, mentions FROM messages WHERE chat = ?1 AND from_me = 0
++                 AND id NOT LIKE 'zapfast-timer-%'
++                 ORDER BY timestamp DESC, COALESCE(history_order, 9223372036854775807) DESC,
++                          rowid DESC
++                 LIMIT ?2",
++            )
++            .unwrap();
++        let rows = statement
++            .query_map(params![chat, unread], |row| {
++                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
++            })
++            .unwrap();
++        let mut oldest = None;
++        for row in rows {
++            let (id, mentions) = row.unwrap();
++            let mentions: Vec<crate::model::MentionRef> =
++                serde_json::from_str(&mentions).unwrap_or_default();
++            if mentions
++                .iter()
++                .any(|mention| crate::mentions::names_us(mention, ours))
++            {
++                oldest = Some(id);
++            }
++        }
++        oldest
++    }
++
++    /// Patched build: the indexed lookup finds what reading every unread
++    /// message found, with many messages to a second, history order, our own
++    /// messages and timer notices mixed in.
++    #[test]
++    fn the_indexed_unread_mention_matches_reading_every_message() {
++        let archive = Archive::in_memory().expect("opens");
++        let chat = "1-3@g.us";
++        archive.ensure_chat(chat, "Club").expect("chat");
++        let me = "15550001111@s.whatsapp.net";
++        let ours = [me];
++        let ping = crate::model::MentionRef {
++            user: "15550001111".into(),
++            id: me.into(),
++        };
++        let other = crate::model::MentionRef {
++            user: "15550002222".into(),
++            id: "15550002222@s.whatsapp.net".into(),
++        };
++        let mut state = 0x2545_f491_4f6c_dd1d_u64;
++        let mut next = |below: u64| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            state % below
++        };
++        let count = 400;
++        for n in 0..count {
++            let id = if next(25) == 0 {
++                format!("zapfast-timer-{n}")
++            } else {
++                format!("m{n}")
++            };
++            let mut row = message(chat, &id, 1_000 + next(80) as i64, next(5) == 0);
++            row.mentions = match next(6) {
++                0 => vec![ping.clone()],
++                1 => vec![other.clone()],
++                _ => Vec::new(),
++            };
++            row.history_order = (next(3) == 0).then(|| next(1_000) as i64);
++            archive.insert_message(&row, None).expect("insert");
++        }
++        let mut found = 0;
++        for unread in 0..=count + 5 {
++            let indexed = archive.unread_mention(chat, unread, &ours).unwrap();
++            assert_eq!(
++                indexed,
++                unread_mention_by_reading(&archive, chat, unread, &ours),
++                "{unread} unread"
++            );
++            found += usize::from(indexed.is_some());
++        }
++        assert!(found > 300, "the mentions were found: {found}");
++    }
++
++    /// Patched build: counting out the unread window reads the index alone.
++    #[test]
++    fn the_unread_window_is_counted_on_the_index() {
++        let archive = Archive::in_memory().expect("opens");
++        for query in [UNREAD_WINDOW_START, UNREAD_NEWER_THAN] {
++            let plan: Vec<String> = archive
++                .connection
++                .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
++                .unwrap()
++                .query_map(params!["1-3@g.us", 5], |row| row.get(3))
++                .unwrap()
++                .collect::<Result<_>>()
++                .unwrap();
++            assert!(
++                plan.iter()
++                    .any(|step| step.contains("COVERING INDEX messages_incoming")),
++                "{query}: {plan:?}"
++            );
++        }
++    }
++
+     #[test]
+     fn the_oldest_unread_mention_of_us_is_found() {
+         let archive = Archive::in_memory().expect("opens");
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index de8b2eab..a5798505 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -70,6 +70,9 @@
+ mod stickers;
+ #[cfg(test)]
+ mod write_batching;
++// Patched build: see `catch_up_bench`.
++#[cfg(test)]
++mod catch_up_bench;
+ 
+ use super::{
+     Command, Event, GroupEdit, LinkStatus, MessageRemovalOutcome, Refusal, SendTurn, Unsent, Waker,
+diff --git a/src/backend/worker/catch_up_bench.rs b/src/backend/worker/catch_up_bench.rs
+new file mode 100644
+index 00000000..c08508bd
+--- /dev/null
++++ b/src/backend/worker/catch_up_bench.rs
+@@ -0,0 +1,192 @@
++//! Patched build: how long the worker takes to file a catch-up, the backlog
++//! WhatsApp sends after a long time offline. The library hands it over in
++//! batches of up to 200, all queued at once, and the window shows
++//! "Connecting…" until the worker reaches the `Connected` event behind them.
++//!
++//! Ignored, so it never runs with the suite. Run it alone:
++//!
++//! ```sh
++//! cargo test --release --lib catch_up_bench -- --ignored --nocapture
++//! ```
++//!
++//! `ZAPFAST_BENCH_MESSAGES` and `ZAPFAST_BENCH_CHATS` change the size, and
++//! `ZAPFAST_BENCH_ARCHIVED` files that many older messages first, untimed,
++//! as a long-used archive holds; with `ZAPFAST_BENCH_READ=1` they are read
++//! before the catch-up starts. All the data is synthetic: made-up ids, names
++//! and text.
++
++use super::*;
++
++fn setting(name: &str, default: usize) -> usize {
++    std::env::var(name)
++        .ok()
++        .and_then(|value| value.parse().ok())
++        .unwrap_or(default)
++}
++
++/// The `n`th message of the backlog: chats take turns, a third of them
++/// groups, with a photo now and then and some replies.
++fn backlog_message(prefix: &str, n: usize, chats: usize, at: i64) -> wa_events::InboundMessage {
++    let index = n % chats;
++    let group = index % 3 == 0;
++    let chat = if group {
++        format!("1203630000{index:05}@g.us")
++    } else {
++        format!("1202555{index:05}@s.whatsapp.net")
++    };
++    let sender = if group {
++        format!("1202666{:05}@s.whatsapp.net", n % 11)
++    } else {
++        chat.clone()
++    };
++    let mut message = wa::Message::default();
++    match n % 20 {
++        0 => {
++            message.image_message = MessageField::some({
++                let mut image = wa::message::ImageMessage::default();
++                image.url = Some(format!("https://mmg.example.invalid/{n}"));
++                image.direct_path = Some(format!("/v/t62/{n}"));
++                image.mimetype = Some("image/jpeg".into());
++                image.media_key = Some(vec![7; 32]);
++                image.file_sha256 = Some(vec![8; 32]);
++                image.file_enc_sha256 = Some(vec![9; 32]);
++                image.file_length = Some(180_000);
++                image.jpeg_thumbnail = Some(vec![1; 6_000]);
++                image
++            });
++        }
++        1..=3 => {
++            message.extended_text_message = MessageField::some({
++                let mut text = wa::message::ExtendedTextMessage::default();
++                text.text = Some(format!("a reply number {n} with a few more words in it"));
++                text.context_info = MessageField::some({
++                    let mut context = wa::ContextInfo::default();
++                    context.stanza_id = Some(format!("{prefix}{}", n.saturating_sub(chats)));
++                    context.participant = Some(sender.clone());
++                    context.quoted_message = MessageField::some({
++                        let mut quoted = wa::Message::default();
++                        quoted.conversation = Some("the message replied to".into());
++                        quoted
++                    });
++                    context
++                });
++                text
++            });
++        }
++        _ => {
++            message.conversation = Some(format!(
++                "synthetic message {n}: a line of ordinary chat text of ordinary length"
++            ));
++        }
++    }
++    wa_events::InboundMessage::builder()
++        .message(Arc::new(message))
++        .info(Arc::new(MessageInfo {
++            id: format!("{prefix}{n}").as_str().into(),
++            source: MessageSource {
++                chat: chat.parse().unwrap(),
++                sender: sender.parse().unwrap(),
++                is_group: group,
++                ..Default::default()
++            },
++            timestamp: whatsapp_rust::wacore::time::from_secs(at + n as i64).unwrap(),
++            push_name: format!("Person {}", n % 97).as_str().into(),
++            is_offline: true,
++            ..Default::default()
++        }))
++        .build()
++}
++
++#[test]
++#[ignore = "a benchmark: run alone with --ignored --nocapture"]
++fn catch_up_bench() {
++    let messages = setting("ZAPFAST_BENCH_MESSAGES", 15_000);
++    let chats = setting("ZAPFAST_BENCH_CHATS", 60);
++    let archived = setting("ZAPFAST_BENCH_ARCHIVED", 0);
++    let read = setting("ZAPFAST_BENCH_READ", 0) == 1;
++    let directory = tempfile::tempdir().unwrap();
++    let path = directory.path().join("archive.db");
++    let (mut worker, events, _commands, _wa) = super::receipt_tests::worker();
++    worker.archive = Archive::open_encrypted_for_test(&path, &[7; 32]).unwrap();
++    let runtime = tokio::runtime::Builder::new_current_thread()
++        .enable_all()
++        .build()
++        .unwrap();
++    // What a long-used archive already holds, filed the same way, untimed.
++    let (sender, mut waiting) = mpsc::unbounded_channel();
++    let older: Vec<_> = (0..archived)
++        .map(|n| backlog_message("H", n, chats, 1_700_000_000))
++        .collect();
++    for chunk in older.chunks(200) {
++        let event = wa_events::Event::Messages(
++            wa_events::MessageBatch::builder()
++                .messages(chunk.to_vec().into())
++                .origin(wa_events::BatchOrigin::OfflineDrain)
++                .build(),
++        );
++        let _ = sender.send(RuntimeEvent::WhatsApp {
++            session: worker.account_session,
++            event: Arc::new(event),
++        });
++    }
++    drop(sender);
++    runtime.block_on(async {
++        while let Some(event) = waiting.recv().await {
++            worker.runtime_events(event, &mut waiting).await;
++            while events.try_recv().is_ok() {}
++        }
++    });
++    if read {
++        for chat in worker.archive.chats().unwrap() {
++            worker.archive.set_unread(&chat.id, 0).unwrap();
++        }
++    }
++    let (sender, mut waiting) = mpsc::unbounded_channel();
++    let batch: Vec<_> = (0..messages)
++        .map(|n| backlog_message("B", n, chats, 1_760_000_000))
++        .collect();
++    for chunk in batch.chunks(200) {
++        let event = wa_events::Event::Messages(
++            wa_events::MessageBatch::builder()
++                .messages(chunk.to_vec().into())
++                .origin(wa_events::BatchOrigin::OfflineDrain)
++                .build(),
++        );
++        let _ = sender.send(RuntimeEvent::WhatsApp {
++            session: worker.account_session,
++            event: Arc::new(event),
++        });
++    }
++    drop(sender);
++    let mut ui_events = 0usize;
++    let mut slowest = (Duration::ZERO, 0usize);
++    let mut filed = 0usize;
++    let started = Instant::now();
++    runtime.block_on(async {
++        while let Some(event) = waiting.recv().await {
++            let round = Instant::now();
++            worker.runtime_events(event, &mut waiting).await;
++            let took = round.elapsed();
++            filed += 1;
++            if took > slowest.0 {
++                slowest = (took, filed);
++            }
++            while events.try_recv().is_ok() {
++                ui_events += 1;
++            }
++        }
++    });
++    let seconds = started.elapsed().as_secs_f64();
++    let stored = worker
++        .archive
++        .count_messages_for_test()
++        .expect("count the messages") as usize
++        - archived;
++    println!(
++        "catch-up: {messages} messages in {chats} chats ({archived} already archived{}) filed in {seconds:.2} s ({:.0} a second, {:.2} ms each); {stored} stored; {ui_events} window events; slowest round {:.0} ms",
++        if read { ", read" } else { ", unread" },
++        messages as f64 / seconds,
++        seconds * 1000.0 / messages as f64,
++        slowest.0.as_secs_f64() * 1000.0,
++    );
++}

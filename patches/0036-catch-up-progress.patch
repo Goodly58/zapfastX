@@ -1,0 +1,448 @@
+diff --git a/src/account.rs b/src/account.rs
+index a2f5f1c4..46510616 100644
+--- a/src/account.rs
++++ b/src/account.rs
+@@ -28,6 +28,8 @@
+     pub link: LinkStatus,
+     pub syncing: bool,
+     pub sync_percent: Option<u32>,
++    /// Patched build: see `Event::CatchUp`.
++    pub catch_up: Option<(u32, u32)>,
+     pub me: Option<String>,
+     pub me_lid: Option<String>,
+     pub me_name: Option<String>,
+@@ -181,6 +183,7 @@
+             link: LinkStatus::Starting,
+             syncing: false,
+             sync_percent: None,
++            catch_up: None,
+             me: None,
+             me_lid: None,
+             me_name: None,
+diff --git a/src/app.rs b/src/app.rs
+index c7dcc75d..c063faf1 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -4629,6 +4629,7 @@
+                 }
+             }
+             Event::SyncProgress(percent) => self.sync_percent = Some(percent),
++            Event::CatchUp(progress) => self.catch_up = progress,
+             Event::OlderFetched { chat, more, silent } => {
+                 let conversation = self.conversations.entry(chat).or_default();
+                 if silent {
+@@ -5177,6 +5178,10 @@
+ 
+     /// Updates one account's link state, discarding its drafts when it is unlinked.
+     fn handle_link(&mut self, status: LinkStatus, live: bool) {
++        // Patched build: a catch-up runs only while connecting.
++        if !matches!(status, LinkStatus::Starting | LinkStatus::Connecting) {
++            self.catch_up = None;
++        }
+         // Only a drop after being connected is news; the startup sequence
+         // (Starting, Connecting, Connected) stays silent. An account that is
+         // not on screen is never announced.
+@@ -13044,6 +13049,24 @@
+         assert!(spoken.last().unwrap().starts_with("Back online"));
+     }
+ 
++    /// Patched build: the catch-up count lasts while connecting, and goes
++    /// with the link's next state.
++    #[test]
++    fn a_catch_up_count_ends_with_connecting() {
++        let root = tempfile::tempdir().unwrap();
++        let (mut app, _events) = App::headless(AppDirs::under(root.path()), Settings::default());
++        app.handle_link(LinkStatus::Connecting, true);
++        app.apply_backend_event(Event::CatchUp(Some((200, 1_000))), true);
++        assert_eq!(app.catch_up, Some((200, 1_000)));
++        app.handle_link(LinkStatus::Connecting, true);
++        assert_eq!(app.catch_up, Some((200, 1_000)));
++        app.handle_link(LinkStatus::Connected, true);
++        assert_eq!(app.catch_up, None);
++        app.apply_backend_event(Event::CatchUp(Some((5, 1_000))), true);
++        app.apply_backend_event(Event::CatchUp(None), true);
++        assert_eq!(app.catch_up, None);
++    }
++
+     #[test]
+     fn startup_connection_is_not_announced() {
+         let root = tempfile::tempdir().unwrap();
+diff --git a/src/backend.rs b/src/backend.rs
+index 848db4c4..3711121c 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1521,6 +1521,9 @@
+     Syncing(bool),
+     /// Reported history-sync percentage.
+     SyncProgress(u32),
++    /// Patched build: messages filed of those a catch-up after time offline
++    /// brings, while it runs; `None` once it is over.
++    CatchUp(Option<(u32, u32)>),
+     /// Phone-history result. `more` indicates whether another request may help.
+     /// `silent` marks a background page the reader did not ask for, which must
+     /// not count against the phone's answers.
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index a5798505..bac0808a 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -44,5 +44,7 @@
+ mod bot_replies;
+ mod calls;
++// Patched build: see `catch_up`.
++mod catch_up;
+ mod channel_pictures;
+ mod chat_export;
+ mod contact_names;
+@@ -1133,6 +1135,7 @@
+         link_watch: Default::default(),
+         heartbeat,
+         arrivals: Default::default(),
++        catch_up: None,
+         quote_recovery: Default::default(),
+         forward_queue: None,
+     };
+@@ -1645,6 +1648,8 @@
+     link_watch: link_watch::LinkWatch,
+     /// Patched build: incoming messages kept until filed.
+     arrivals: arrivals::State,
++    /// Patched build: how far a catch-up after time offline has got.
++    catch_up: Option<catch_up::CatchUp>,
+     /// Patched build: asks the phone for quoted messages never filed.
+     quote_recovery: quote_recovery::State,
+     /// Patched build: tells the stall guard the loop came round, and what
+@@ -4466,5 +4471,7 @@
+                     }
+                     self.ingest(&inbound.message, &inbound.info);
+                 }
++                // Patched build: see `catch_up`.
++                self.catch_up_filed(batch.messages.len());
+             }
+             E::UndecryptableMessage(undecryptable) => {
+@@ -4820,7 +4827,13 @@
+                 self.emit(self.me_event());
+                 self.push_name_synced();
+             }
+-            E::OfflineSyncCompleted(_) => self.emit_chats(),
++            // Patched build: see `catch_up`.
++            E::OfflineSyncPreview(preview) => self.catch_up_announced(preview),
++            E::OfflineSyncInterrupted(_) => self.catch_up_over(false),
++            E::OfflineSyncCompleted(_) => {
++                self.catch_up_over(true);
++                self.emit_chats();
++            }
+             E::ServerAck(ack) => self.server_ack(ack),
+             _ => {}
+         }
+@@ -21160,6 +21173,7 @@
+             link_watch: Default::default(),
+             heartbeat: Default::default(),
+             arrivals: Default::default(),
++            catch_up: None,
+             quote_recovery: Default::default(),
+             forward_queue: None,
+         };
+diff --git a/src/backend/worker/catch_up.rs b/src/backend/worker/catch_up.rs
+new file mode 100644
+index 00000000..37e6cb35
+--- /dev/null
++++ b/src/backend/worker/catch_up.rs
+@@ -0,0 +1,215 @@
++//! Patched build: how far a catch-up has got. After a long time offline,
++//! WhatsApp sends what it kept in one long run, announced by its count
++//! (`OfflineSyncPreview`). The window said only "Connecting to WhatsApp…"
++//! until all of it was filed, which looked stuck. Now the banner counts the
++//! messages filed, and the log notes how long the catch-up took.
++
++use std::time::{Duration, Instant};
++
++use whatsapp_rust::types::events as wa_events;
++
++use super::{Event, Worker};
++
++/// Smaller catch-ups are filed before a count could be read.
++const SHOWN_FROM: u32 = 200;
++/// How often the log notes the progress of a long catch-up.
++const LOGGED_EVERY: Duration = Duration::from_secs(10);
++
++pub(super) struct CatchUp {
++    /// The messages WhatsApp said it kept.
++    expected: u32,
++    filed: u32,
++    /// What the banner was last told.
++    shown: u32,
++    started: Instant,
++    logged: Instant,
++}
++
++impl CatchUp {
++    fn progress(&self) -> (u32, u32) {
++        (self.filed.min(self.expected), self.expected)
++    }
++}
++
++impl Worker {
++    /// WhatsApp says what it kept for this device.
++    pub(super) fn catch_up_announced(&mut self, preview: &wa_events::OfflineSyncPreview) {
++        let expected = u32::try_from(preview.messages).unwrap_or(0);
++        log::info!(
++            "catch-up: {} waiting, {expected} of them messages",
++            preview.total
++        );
++        let now = Instant::now();
++        let catch_up = CatchUp {
++            expected,
++            filed: 0,
++            shown: 0,
++            started: now,
++            logged: now,
++        };
++        if expected >= SHOWN_FROM {
++            self.emit(Event::CatchUp(Some(catch_up.progress())));
++        }
++        self.catch_up = Some(catch_up);
++    }
++
++    /// `count` more messages were filed.
++    pub(super) fn catch_up_filed(&mut self, count: usize) {
++        let Some(catch_up) = &mut self.catch_up else {
++            return;
++        };
++        catch_up.filed = catch_up
++            .filed
++            .saturating_add(u32::try_from(count).unwrap_or(u32::MAX));
++        if catch_up.logged.elapsed() >= LOGGED_EVERY {
++            catch_up.logged = Instant::now();
++            log::info!(
++                "catch-up: {} of {} messages filed after {:.0} s",
++                catch_up.filed,
++                catch_up.expected,
++                catch_up.started.elapsed().as_secs_f64()
++            );
++        }
++        // About a hundred steps, so the window is not redrawn per message.
++        let step = (catch_up.expected / 100).max(20);
++        if catch_up.expected < SHOWN_FROM || catch_up.filed < catch_up.shown.saturating_add(step) {
++            return;
++        }
++        catch_up.shown = catch_up.filed;
++        let progress = catch_up.progress();
++        self.emit(Event::CatchUp(Some(progress)));
++    }
++
++    /// The catch-up ended, all filed or cut off by the link.
++    pub(super) fn catch_up_over(&mut self, completed: bool) {
++        let Some(catch_up) = self.catch_up.take() else {
++            return;
++        };
++        log::info!(
++            "catch-up {}: {} of {} messages filed in {:.1} s",
++            if completed { "done" } else { "cut off" },
++            catch_up.filed,
++            catch_up.expected,
++            catch_up.started.elapsed().as_secs_f64()
++        );
++        if catch_up.expected >= SHOWN_FROM {
++            self.emit(Event::CatchUp(None));
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::receipt_tests::worker;
++    use super::*;
++
++    fn preview(messages: i32) -> wa_events::OfflineSyncPreview {
++        wa_events::OfflineSyncPreview::builder()
++            .total(messages + 40)
++            .app_data_changes(0)
++            .messages(messages)
++            .notifications(30)
++            .receipts(10)
++            .calls(0)
++            .statuses(0)
++            .build()
++    }
++
++    fn shown(events: &std::sync::mpsc::Receiver<Event>) -> Vec<Option<(u32, u32)>> {
++        events
++            .try_iter()
++            .filter_map(|event| match event {
++                Event::CatchUp(progress) => Some(progress),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[test]
++    fn a_long_catch_up_counts_its_messages_in_the_banner() {
++        let (mut worker, events, _inbox, _wa) = worker();
++        worker.catch_up_announced(&preview(1_000));
++        assert_eq!(shown(&events), [Some((0, 1_000))]);
++        // Batches too small to move the banner a step stay quiet.
++        worker.catch_up_filed(5);
++        assert!(shown(&events).is_empty());
++        worker.catch_up_filed(195);
++        assert_eq!(shown(&events), [Some((200, 1_000))]);
++        // More than WhatsApp counted still reads as all of them.
++        worker.catch_up_filed(2_000);
++        assert_eq!(shown(&events), [Some((1_000, 1_000))]);
++        worker.catch_up_over(true);
++        assert_eq!(shown(&events), [None]);
++        assert!(worker.catch_up.is_none());
++        worker.catch_up_filed(50);
++        assert!(shown(&events).is_empty(), "no catch-up, no banner");
++    }
++
++    /// The count follows WhatsApp's own events through the worker.
++    #[tokio::test]
++    async fn the_worker_counts_the_messages_it_files() {
++        use std::sync::Arc;
++        use whatsapp_rust::prelude::{MessageBuilderExt, wa};
++        use whatsapp_rust::types::message::{MessageInfo, MessageSource};
++        let (mut worker, events, _inbox, _wa) = worker();
++        let session = worker.account_session;
++        let event = |event| Arc::new(event);
++        worker
++            .whatsapp_event(
++                session,
++                event(wa_events::Event::OfflineSyncPreview(preview(400))),
++            )
++            .await;
++        let peer = "12025550111@s.whatsapp.net";
++        let inbound: Vec<_> = (0..400)
++            .map(|n| {
++                wa_events::InboundMessage::builder()
++                    .message(Arc::new(wa::Message::text(&format!("fixture {n}"))))
++                    .info(Arc::new(MessageInfo {
++                        id: format!("C{n}").as_str().into(),
++                        source: MessageSource {
++                            chat: peer.parse().unwrap(),
++                            sender: peer.parse().unwrap(),
++                            ..Default::default()
++                        },
++                        timestamp: whatsapp_rust::wacore::time::from_secs(1_760_000_000 + n)
++                            .unwrap(),
++                        is_offline: true,
++                        ..Default::default()
++                    }))
++                    .build()
++            })
++            .collect();
++        for chunk in inbound.chunks(200) {
++            let batch = wa_events::MessageBatch::builder()
++                .messages(chunk.to_vec().into())
++                .origin(wa_events::BatchOrigin::OfflineDrain)
++                .build();
++            worker
++                .whatsapp_event(session, event(wa_events::Event::Messages(batch)))
++                .await;
++        }
++        let completed = wa_events::OfflineSyncCompleted::builder()
++            .count(440)
++            .build();
++        worker
++            .whatsapp_event(
++                session,
++                event(wa_events::Event::OfflineSyncCompleted(completed)),
++            )
++            .await;
++        assert_eq!(
++            shown(&events),
++            [Some((0, 400)), Some((200, 400)), Some((400, 400)), None]
++        );
++    }
++
++    #[test]
++    fn a_short_catch_up_shows_no_count() {
++        let (mut worker, events, _inbox, _wa) = worker();
++        worker.catch_up_announced(&preview(150));
++        worker.catch_up_filed(150);
++        worker.catch_up_over(false);
++        assert!(shown(&events).is_empty());
++    }
++}
+diff --git a/src/ui/mod.rs b/src/ui/mod.rs
+index 402bf16d..b3cefb96 100644
+--- a/src/ui/mod.rs
++++ b/src/ui/mod.rs
+@@ -560,6 +560,14 @@
+ /// and a button.
+ const BANNER_MIN_CONTENT: f32 = 320.0;
+ 
++/// Patched build: the banner while a catch-up after time offline is filed.
++fn catch_up_text(locale: crate::i18n::Locale, filed: u32, total: u32) -> String {
++    let percent = u64::from(filed) * 100 / u64::from(total.max(1));
++    crate::i18n::gettext(locale, "Catching up on {total} messages… {percent}%")
++        .replace("{total}", &total.to_string())
++        .replace("{percent}", &percent.to_string())
++}
++
+ fn banner(app: &mut App, ui: &mut egui::Ui) {
+     // Patched build: stuck message handling comes first.
+     if stall::banner(app, ui) {
+@@ -595,7 +603,11 @@
+         LinkStatus::Connected => return,
+         LinkStatus::Starting | LinkStatus::Connecting => (
+             Icon::Refresh,
+-            crate::i18n::gettext(app.locale, "Connecting to WhatsApp…").into_owned(),
++            match app.catch_up {
++                // Patched build: see `Event::CatchUp`.
++                Some((filed, total)) => catch_up_text(app.locale, filed, total),
++                None => crate::i18n::gettext(app.locale, "Connecting to WhatsApp…").into_owned(),
++            },
+             palette.secondary,
+             false,
+             None,
+@@ -1128,6 +1140,51 @@
+         assert!(press(&mut app, egui::PointerButton::Extra1).is_empty());
+     }
+ 
++    /// Patched build: a catch-up counts in the connecting banner, without
++    /// keeping the window redrawing.
++    #[test]
++    fn a_catch_up_counts_in_the_connecting_banner() {
++        assert_eq!(
++            catch_up_text(crate::i18n::Locale::English, 4_210, 15_195),
++            "Catching up on 15195 messages… 27%"
++        );
++        assert_eq!(
++            catch_up_text(crate::i18n::Locale::English, 0, 0),
++            "Catching up on 0 messages… 0%"
++        );
++        let root = tempfile::tempdir().unwrap();
++        let mut app = App::headless(
++            crate::paths::AppDirs::under(root.path()),
++            crate::settings::Settings::default(),
++        )
++        .0;
++        app.link = LinkStatus::Connecting;
++        app.catch_up = Some((4_210, 15_195));
++        let ctx = egui::Context::default();
++        theme::install(&ctx);
++        let mut delay = std::time::Duration::ZERO;
++        for index in 0..6 {
++            let mut output = ctx.run_ui(
++                egui::RawInput {
++                    time: Some(index as f64),
++                    screen_rect: Some(egui::Rect::from_min_size(
++                        egui::Pos2::ZERO,
++                        egui::vec2(1180.0, 780.0),
++                    )),
++                    ..Default::default()
++                },
++                |ui| banner(&mut app, ui),
++            );
++            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
++            output.textures_delta.clear();
++        }
++        assert!(
++            delay > std::time::Duration::from_millis(100),
++            "catch-up banner requested {delay:?}: {:?}",
++            ctx.repaint_causes()
++        );
++    }
++
+     #[test]
+     fn history_sync_banner_does_not_animate_the_idle_window() {
+         let root = tempfile::tempdir().unwrap();
