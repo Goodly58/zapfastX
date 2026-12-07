@@ -16,6 +16,7 @@ CARDS = {
     "edits-card": "edits.png",
     "ghost-card": "ghost.png",
     "scheduled-card": "scheduled.png",
+    "reminders-card": "reminders.png",
     "updates-card": "updates.png",
 }
 

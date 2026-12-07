@@ -26,6 +26,7 @@
   <img src="docs/scheduled.png" width="49%" alt="Right-click Send to schedule a message for later">
 </p>
 <p align="center">
+  <img src="docs/reminders.png" width="49%" alt="Right-click a message, Remind me, to get a notification about it later">
   <img src="docs/updates.png" width="49%" alt="Each upstream release is patched and offered as an update">
 </p>
 
