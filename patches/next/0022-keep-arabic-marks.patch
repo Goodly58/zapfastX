@@ -1,5 +1,5 @@
 diff --git a/src/demo.rs b/src/demo.rs
-index 9c3cdff..5f6c0a9 100644
+index c6ab735..d9b1964 100644
 --- a/src/demo.rs
 +++ b/src/demo.rs
 @@ -260,6 +260,10 @@ pub const RTL_SELF_CHAT: [&str; 4] = [
@@ -13,7 +13,7 @@ index 9c3cdff..5f6c0a9 100644
  /// Numbers inside right-to-left text on the `rtl` page: Arabic-Indic and
  /// European digits, a time, and a phone number, each reading left to right.
  const RTL_NUMBERS: &str = "لدي ٤٥ رسالة، الساعة ١٢:٣٠\nعندي 45 رسالة\nاتصل على +00 (00) 00000-0000";
-@@ -2480,6 +2484,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+@@ -2535,6 +2539,12 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
                  app.typing.clear();
                  app.scroll_to_bottom = true;
              }
@@ -26,15 +26,15 @@ index 9c3cdff..5f6c0a9 100644
              "arabic-reply" => {
                  let chat = SAMPLES[0].id;
                  let now = crate::util::now();
-@@ -9801,6 +9811,7 @@ mod tests {
-             "chat-search",
+@@ -10121,6 +10131,7 @@ mod tests {
              "chat-search-day",
              "chat-search-rtl",
+             "chat-search-accents",
 +            "arabic-fields",
              "unread",
              "private",
              "favorites",
-@@ -22846,6 +22857,60 @@ mod tests {
+@@ -24281,6 +24292,60 @@ mod tests {
          }
      }
  
@@ -95,7 +95,7 @@ index 9c3cdff..5f6c0a9 100644
      /// A call entry draws as WhatsApp's: the glyph's disc centred on the
      /// title and detail together, the detail under the title at its start,
      /// and the time on the detail's line at the bubble's end, on both sides
-@@ -23199,10 +23264,12 @@ mod tests {
+@@ -24634,10 +24699,12 @@ mod tests {
                      data.get_temp::<egui::Rect>(crate::ui::conversation::composer_pill_id())
                  })
                  .expect("the composer is drawn");
@@ -112,10 +112,10 @@ index 9c3cdff..5f6c0a9 100644
                  pill,
                  text,
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 8a0cc20..90febc6 100644
+index 49d9914..01506d6 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1793,7 +1793,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1814,7 +1814,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                          .size()
                          .y
                  })
@@ -129,7 +129,7 @@ index 8a0cc20..90febc6 100644
                  .unwrap_or(line_height)
                  .clamp(min_text_height, min_text_height * 6.0);
              let row_height = (text_height + 2.0 * field_margin).max(line);
-@@ -1873,14 +1878,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1894,14 +1899,26 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                          ui.set_width((field_width - 16.0).max(0.0));
                          ui.vertical(|ui| {
                          ui.spacing_mut().item_spacing.y = 0.0;
@@ -159,7 +159,7 @@ index 8a0cc20..90febc6 100644
                              .auto_shrink([false, false])
                              .show(ui, |ui| {
                                  // egui 0.37 gives a text field at least a widget's height
-@@ -1911,8 +1928,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1932,8 +1949,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                      .filter(|range| !range.is_empty());
                                  let mut output = egui::TextEdit::multiline(&mut app.composer)
                                      .id(id)
@@ -169,7 +169,7 @@ index 8a0cc20..90febc6 100644
                                      .hint_text(
                                          egui::RichText::new(if app.pending.is_empty() {
                                              crate::i18n::gettext(app.locale, "Type a message")
-@@ -2114,7 +2130,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2154,7 +2170,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                      response.request_focus();
                                  }
                              });
@@ -178,7 +178,7 @@ index 8a0cc20..90febc6 100644
                          });
                      });
                  if view_once
-@@ -2338,6 +2354,11 @@ fn layout_draft(
+@@ -2385,6 +2401,11 @@ fn layout_draft(
      )
  }
  

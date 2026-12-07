@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 0f9ae99f..16810cbe 100644
+index 0b0a319..619781a 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -9212,6 +9212,7 @@ dependencies = [
@@ -11,13 +11,13 @@ index 0f9ae99f..16810cbe 100644
   "eframe",
   "egui",
 diff --git a/Cargo.toml b/Cargo.toml
-index 566cddb2..6524be91 100644
+index 2b9d309..1863b43 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -100,6 +100,9 @@ base64 = "0.23"
  # SQLCipher encrypts the archive; the device store shares the same library.
  # Bundle OpenSSL so all release platforms use the same encryption provider.
- rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl"] }
+ rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
 +# Patched build: sets up the device store's connections. Already included
 +# through the WhatsApp library at this version.
 +diesel = { version = "2.4.0", default-features = false, features = ["sqlite"] }
@@ -25,7 +25,7 @@ index 566cddb2..6524be91 100644
  getrandom = "0.4"
  zeroize = "1"
 diff --git a/src/app.rs b/src/app.rs
-index 6615ae72..d18a913b 100644
+index 8a14000..565d098 100644
 --- a/src/app.rs
 +++ b/src/app.rs
 @@ -1481,6 +1481,8 @@ impl App {
@@ -37,7 +37,7 @@ index 6615ae72..d18a913b 100644
          let mut roster = AccountRoster::load(&dirs.accounts_file())?;
          if roster.order.is_empty() {
              roster = AccountRoster::default();
-@@ -7469,6 +7471,8 @@ impl App {
+@@ -7486,6 +7488,8 @@ impl App {
      fn save_settings(&mut self) {
          self.settings_dirty = false;
          self.last_settings_save = Instant::now();
@@ -47,7 +47,7 @@ index 6615ae72..d18a913b 100644
              .settings
              .save_to(&self.files, &self.dirs.settings_file())
 diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
-index 0f569a5c..10bfa848 100644
+index 0f569a5..10bfa84 100644
 --- a/src/archive/arrivals.rs
 +++ b/src/archive/arrivals.rs
 @@ -6,7 +6,9 @@
@@ -100,10 +100,10 @@ index 0f569a5c..10bfa848 100644
      fn a_message_that_never_files_is_let_go() {
          let arrivals = Arrivals::in_memory();
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 4f6b2455..bcfb0433 100644
+index 1177f06..179058e 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -3656,7 +3656,12 @@ impl Worker {
+@@ -3668,7 +3668,12 @@ impl Worker {
          if let Some(parent) = path.parent() {
              let _ = std::fs::create_dir_all(parent);
          }
@@ -117,7 +117,7 @@ index 4f6b2455..bcfb0433 100644
              Ok(store) => store,
              Err(error) => {
                  self.set_status(LinkStatus::Failed(
-@@ -3673,6 +3678,10 @@ impl Worker {
+@@ -3685,6 +3690,10 @@ impl Worker {
                  abprops::web::ENABLE_WEB_CALLING,
                  abprops::web::ENABLE_WEB_GROUP_CALLING,
              ]);
@@ -129,7 +129,7 @@ index 4f6b2455..bcfb0433 100644
              Some(proxy) => {
                  log::info!("connecting through the proxy {}", proxy.redacted());
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
-index 1ae24282..225e5491 100644
+index 1ae2428..225e549 100644
 --- a/src/backend/worker/arrivals.rs
 +++ b/src/backend/worker/arrivals.rs
 @@ -5,7 +5,8 @@ use std::sync::Arc;
@@ -269,7 +269,7 @@ index 1ae24282..225e5491 100644
      async fn what_an_earlier_run_left_is_filed_once_linked() {
          let store = Arrivals::in_memory();
 diff --git a/src/backend/worker/device_store.rs b/src/backend/worker/device_store.rs
-index 7b4800da..17b3ac9b 100644
+index 7b4800d..17b3ac9 100644
 --- a/src/backend/worker/device_store.rs
 +++ b/src/backend/worker/device_store.rs
 @@ -7,11 +7,28 @@
@@ -363,7 +363,7 @@ index 7b4800da..17b3ac9b 100644
  }
 diff --git a/src/hold_until_saved.rs b/src/hold_until_saved.rs
 new file mode 100644
-index 00000000..d88c9ba4
+index 0000000..d88c9ba
 --- /dev/null
 +++ b/src/hold_until_saved.rs
 @@ -0,0 +1,18 @@
@@ -386,7 +386,7 @@ index 00000000..d88c9ba4
 +    HOLD.load(Ordering::Relaxed)
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index b4f981bf..84227c46 100644
+index b4f981b..84227c4 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -31,6 +31,7 @@ pub mod geo;
@@ -398,7 +398,7 @@ index b4f981bf..84227c46 100644
  pub mod image_cache;
  pub mod image_preview;
 diff --git a/src/settings.rs b/src/settings.rs
-index 06ab3e68..e6588eda 100644
+index 06ab3e6..e6588ed 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
 @@ -625,6 +625,9 @@ pub struct Settings {
@@ -438,7 +438,7 @@ index 06ab3e68..e6588eda 100644
      /// platform's; the choice is saved by name.
      #[test]
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 6c9b096c..68b70f1d 100644
+index 6c9b096..68b70f1 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
 @@ -794,6 +794,15 @@ fn sections(app: &App) -> Vec<Section> {
