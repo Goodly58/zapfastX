@@ -129,7 +129,7 @@ index bac0808..2fb7ca5 100644
              session: worker.account_session,
          };
 diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
-index 455bbd4..b790b97 100644
+index 455bbd4..bde9544 100644
 --- a/src/backend/worker/quote_recovery.rs
 +++ b/src/backend/worker/quote_recovery.rs
 @@ -1,508 +1,690 @@
@@ -662,7 +662,7 @@ index 455bbd4..b790b97 100644
 +use std::sync::Arc;
 +use std::time::{Duration, Instant};
 +
-+use whatsapp_rust::prelude::{Jid, MessageField, wa};
++use whatsapp_rust::prelude::{Jid, MessageExt, MessageField, wa};
 +use whatsapp_rust::types::message::{MessageInfo, MessageSource};
 +use whatsapp_rust::wacore_binary::jid::JidExt;
 +use whatsapp_rust::waproto::buffa::Message as _;
