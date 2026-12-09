@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index d5cafefa..e6981a97 100644
+index 15c45da..ae5d13f 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -5920,6 +5920,10 @@ impl App {
+@@ -6407,6 +6407,10 @@ impl App {
                  self.locale,
                  "Not sent: view-once mode is available for one photo at a time.",
              ),
@@ -13,7 +13,7 @@ index d5cafefa..e6981a97 100644
          };
          self.toast_error(message.into_owned());
      }
-@@ -6828,6 +6832,63 @@ impl App {
+@@ -7336,6 +7340,63 @@ impl App {
          self.follow_outgoing();
      }
  
@@ -78,7 +78,7 @@ index d5cafefa..e6981a97 100644
      pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
          self.composer_mentions.clone()
 diff --git a/src/backend.rs b/src/backend.rs
-index 18940e44..182ef25d 100644
+index 8d1d11a..98be49a 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
 @@ -229,6 +229,17 @@ pub enum Command {
@@ -99,7 +99,7 @@ index 18940e44..182ef25d 100644
      SendLocation {
          chat: ChatId,
          latitude: f64,
-@@ -1774,6 +1785,8 @@ pub enum Refusal {
+@@ -1894,6 +1905,8 @@ pub enum Refusal {
      QuoteUnavailable,
      /// View-once sends must be one photo, not a document or batch.
      UnsupportedViewOnce,
@@ -109,10 +109,10 @@ index 18940e44..182ef25d 100644
  
  /// The content of a refused send.
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 9ec2af77..c20f6d90 100644
+index 654ba23..c1ab57b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1386,6 +1386,7 @@ pub async fn run(
+@@ -1391,6 +1391,7 @@ pub async fn run(
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
@@ -120,7 +120,7 @@ index 9ec2af77..c20f6d90 100644
      worker.backfill();
      worker.backfill_lottie_stickers();
      worker.backfill_extended_polls();
-@@ -1490,6 +1491,12 @@ pub async fn run(
+@@ -1495,6 +1496,12 @@ pub async fn run(
              }
              _ = tick.tick() => {
                  worker.watch_link();
@@ -133,7 +133,7 @@ index 9ec2af77..c20f6d90 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -5223,6 +5230,8 @@ impl Worker {
+@@ -5445,6 +5452,8 @@ impl Worker {
          }
          let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
          let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
@@ -141,8 +141,8 @@ index 9ec2af77..c20f6d90 100644
 +        crate::scheduled::forget(&self.dirs.id, &self.dirs.state);
          self.emit(Event::Chats(Vec::new()));
          self.emit_labels();
-         self.emit(Event::Drafts(Vec::new()));
-@@ -7916,6 +7925,15 @@ impl Worker {
+         self.emit_communities();
+@@ -8196,6 +8205,15 @@ impl Worker {
                  preview,
              } => self.send_text(chat, text, quoting, mentions, preview),
              Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
@@ -158,7 +158,7 @@ index 9ec2af77..c20f6d90 100644
              Command::SendLocation {
                  chat,
                  latitude,
-@@ -12449,6 +12467,195 @@ impl Worker {
+@@ -12866,6 +12884,195 @@ impl Worker {
          (self.send_turns.insert(chat.clone(), next), turn)
      }
  
@@ -355,7 +355,7 @@ index 9ec2af77..c20f6d90 100644
      fn send_files(
          &mut self,
 diff --git a/src/lib.rs b/src/lib.rs
-index 8a8ff7c6..101614c7 100644
+index 8a8ff7c..101614c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -52,6 +52,7 @@ pub mod privacy;
@@ -368,7 +368,7 @@ index 8a8ff7c6..101614c7 100644
  pub mod sticker_meta;
 diff --git a/src/scheduled.rs b/src/scheduled.rs
 new file mode 100644
-index 00000000..9dcab3db
+index 0000000..9dcab3d
 --- /dev/null
 +++ b/src/scheduled.rs
 @@ -0,0 +1,869 @@
@@ -1242,7 +1242,7 @@ index 00000000..9dcab3db
 +    }
 +}
 diff --git a/src/ui/attachment_preview.rs b/src/ui/attachment_preview.rs
-index 9f080dda..75d40126 100644
+index 376017c..13d6100 100644
 --- a/src/ui/attachment_preview.rs
 +++ b/src/ui/attachment_preview.rs
 @@ -161,7 +161,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
@@ -1279,10 +1279,10 @@ index 9f080dda..75d40126 100644
          });
      if let Some(index) = remove {
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 80ce5b78..bb1921fb 100644
+index c37d1e2..ed45481 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1684,6 +1684,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1688,6 +1688,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
              {
                  unsent_voice_strip(app, ui, samples);
              }
@@ -1290,7 +1290,7 @@ index 80ce5b78..bb1921fb 100644
              if app.editing.is_some() {
                  edit_strip(app, ui);
              } else if let Some(reply_id) = app.reply_to.clone() {
-@@ -2197,7 +2198,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2201,7 +2202,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                      } else {
                          Icon::Send
                      };
@@ -1299,7 +1299,7 @@ index 80ce5b78..bb1921fb 100644
                          ui,
                          icon_kind,
                          button_width,
-@@ -2206,11 +2207,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2210,11 +2211,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                          icon,
                          crate::i18n::gettext(app.locale, "Send").as_ref(),
                      )
@@ -1323,7 +1323,7 @@ index 80ce5b78..bb1921fb 100644
                  });
                  }
              },
-@@ -2588,6 +2598,129 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+@@ -2597,6 +2607,129 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
      }
  }
  

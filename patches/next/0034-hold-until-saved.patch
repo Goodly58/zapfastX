@@ -1,8 +1,8 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 0b0a319..619781a 100644
+index 8b358d5..66337c1 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -9212,6 +9212,7 @@ dependencies = [
+@@ -9110,6 +9110,7 @@ dependencies = [
   "base64 0.23.1",
   "cbc",
   "clap",
@@ -11,10 +11,10 @@ index 0b0a319..619781a 100644
   "eframe",
   "egui",
 diff --git a/Cargo.toml b/Cargo.toml
-index 2b9d309..1863b43 100644
+index 8443906..3574621 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -100,6 +100,9 @@ base64 = "0.23"
+@@ -106,6 +106,9 @@ base64 = "0.23"
  # SQLCipher encrypts the archive; the device store shares the same library.
  # Bundle OpenSSL so all release platforms use the same encryption provider.
  rusqlite = { version = "0.43", features = ["bundled-sqlcipher-vendored-openssl", "functions"] }
@@ -25,10 +25,10 @@ index 2b9d309..1863b43 100644
  getrandom = "0.4"
  zeroize = "1"
 diff --git a/src/app.rs b/src/app.rs
-index 8a14000..565d098 100644
+index d74cb87..94ce5b7 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -1481,6 +1481,8 @@ impl App {
+@@ -1530,6 +1530,8 @@ impl App {
          options: AppOptions,
      ) -> std::io::Result<Self> {
          crate::proxy::configure(&settings.proxy);
@@ -37,7 +37,7 @@ index 8a14000..565d098 100644
          let mut roster = AccountRoster::load(&dirs.accounts_file())?;
          if roster.order.is_empty() {
              roster = AccountRoster::default();
-@@ -7486,6 +7488,8 @@ impl App {
+@@ -7977,6 +7979,8 @@ impl App {
      fn save_settings(&mut self) {
          self.settings_dirty = false;
          self.last_settings_save = Instant::now();
@@ -100,10 +100,10 @@ index 0f569a5..10bfa84 100644
      fn a_message_that_never_files_is_let_go() {
          let arrivals = Arrivals::in_memory();
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 1177f06..179058e 100644
+index 5e75815..e49503b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -3668,7 +3668,12 @@ impl Worker {
+@@ -3839,7 +3839,12 @@ impl Worker {
          if let Some(parent) = path.parent() {
              let _ = std::fs::create_dir_all(parent);
          }
@@ -117,7 +117,7 @@ index 1177f06..179058e 100644
              Ok(store) => store,
              Err(error) => {
                  self.set_status(LinkStatus::Failed(
-@@ -3685,6 +3690,10 @@ impl Worker {
+@@ -3856,6 +3861,10 @@ impl Worker {
                  abprops::web::ENABLE_WEB_CALLING,
                  abprops::web::ENABLE_WEB_GROUP_CALLING,
              ]);
@@ -129,7 +129,7 @@ index 1177f06..179058e 100644
              Some(proxy) => {
                  log::info!("connecting through the proxy {}", proxy.redacted());
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
-index 1ae2428..225e549 100644
+index fcfbaab..58f2592 100644
 --- a/src/backend/worker/arrivals.rs
 +++ b/src/backend/worker/arrivals.rs
 @@ -5,7 +5,8 @@ use std::sync::Arc;
@@ -141,7 +141,7 @@ index 1ae2428..225e549 100644
 +use whatsapp_rust::prelude::{Client, Jid, wa};
  use whatsapp_rust::types::events as wa_events;
  use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
- use whatsapp_rust::waproto::buffa::Message as _;
+ use whatsapp_rust::waproto::protobuf::Message as _;
 @@ -17,6 +18,12 @@ use crate::archive::arrivals::{Arrivals, Kept, Key};
  /// anyway: filed before it, attachments cannot download.
  const LINK_WAIT: Duration = Duration::from_secs(30);
@@ -238,7 +238,7 @@ index 1ae2428..225e549 100644
 +        &self,
 +        _client: Arc<Client>,
 +        batch: &[wa_events::InboundMessage],
-+    ) -> anyhow::Result<()> {
++    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 +        self.save(batch).await;
 +        Ok(())
 +    }
@@ -438,7 +438,7 @@ index 06ab3e6..e6588ed 100644
      /// platform's; the choice is saved by name.
      #[test]
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 6c9b096..68b70f1 100644
+index dcb13bf..ad5b96a 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
 @@ -794,6 +794,15 @@ fn sections(app: &App) -> Vec<Section> {

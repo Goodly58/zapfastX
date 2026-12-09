@@ -1,5 +1,5 @@
 diff --git a/src/bidi.rs b/src/bidi.rs
-index 93af6d5..700d298 100644
+index 1bfb558..f185ca0 100644
 --- a/src/bidi.rs
 +++ b/src/bidi.rs
 @@ -37,7 +37,22 @@ pub fn layout_editor(
@@ -26,17 +26,18 @@ index 93af6d5..700d298 100644
      job.wrap.max_width = wrap;
      job.break_on_newline = multiline;
      job.keep_trailing_whitespace = true;
-@@ -49,7 +64,7 @@ pub fn layout_editor(
+@@ -47,8 +62,7 @@ pub fn layout_editor(
+             section.format.line_height = Some(line_height);
+         }
      }
-     let mut galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-     reorder_rtl_runs(Arc::make_mut(&mut galley));
+-    let galley = fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)));
 -    (galley, clusters)
-+    galley
++    fastframe_ui::bidi::reorder(ui.fonts_mut(|fonts| fonts.layout_job(job)))
  }
  
- /// Single-line field galley. Emoji stay visible; the logical buffer is unchanged.
+ /// Places each line of `galley` in visual order and records logical caret
 diff --git a/src/markup.rs b/src/markup.rs
-index 3cf17a3..4914dae 100644
+index 4bf0ed8..0f2d0d1 100644
 --- a/src/markup.rs
 +++ b/src/markup.rs
 @@ -4,10 +4,13 @@
@@ -74,7 +75,7 @@ index 3cf17a3..4914dae 100644
  }
  
  /// Lays text out within `max_width`.
-@@ -240,7 +256,135 @@ fn tally(read: usize) {
+@@ -335,7 +351,136 @@ fn tally(read: usize) {
      let _ = read;
  }
  
@@ -129,6 +130,7 @@ index 3cf17a3..4914dae 100644
 +            } else {
 +                0.0
 +            },
++            wrap_indent: section.wrap_indent,
 +            byte_range: ByteIndex(range.start)..ByteIndex(range.end),
 +            format,
 +        };
@@ -210,7 +212,7 @@ index 3cf17a3..4914dae 100644
      let mut spans = Vec::new();
      let mut in_block = false;
      let mut first = true;
-@@ -256,6 +400,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -351,6 +496,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
          // A standalone ``` toggles a block. Inline ``` is handled below.
          if trimmed.trim() == "```" {
              in_block = !in_block;
@@ -220,7 +222,7 @@ index 3cf17a3..4914dae 100644
              continue;
          }
          if in_block {
-@@ -272,8 +419,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -367,8 +515,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
              quote = true;
              content = rest;
              spans.push(Span {
@@ -231,7 +233,7 @@ index 3cf17a3..4914dae 100644
                  ..Default::default()
              });
          }
-@@ -284,7 +432,11 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -379,7 +528,11 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
              .find_map(|marker| body.strip_prefix(marker));
          if let Some(rest) = bullet {
              spans.push(Span {
@@ -244,7 +246,7 @@ index 3cf17a3..4914dae 100644
                  quote,
                  ..Default::default()
              });
-@@ -292,7 +444,10 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -387,7 +540,10 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
          }
          for mut span in inline(content) {
              span.quote = quote;
@@ -256,7 +258,7 @@ index 3cf17a3..4914dae 100644
                  spans.push(span);
              } else {
                  spans.extend(link_and_mention(span, mentions));
-@@ -334,11 +489,13 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -429,11 +585,13 @@ fn inline(line: &str) -> Vec<Span> {
              && close > i + 3
          {
              flush(&mut run, &mut spans, flags);
@@ -270,7 +272,7 @@ index 3cf17a3..4914dae 100644
              i = close + 3;
              continue;
          }
-@@ -348,11 +505,13 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -443,11 +601,13 @@ fn inline(line: &str) -> Vec<Span> {
              let close = i + 1 + close;
              if close > i + 1 {
                  flush(&mut run, &mut spans, flags);
@@ -284,7 +286,7 @@ index 3cf17a3..4914dae 100644
                  i = close + 1;
                  continue;
              }
-@@ -366,12 +525,14 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -461,12 +621,14 @@ fn inline(line: &str) -> Vec<Span> {
              if flags[index] {
                  if is_closer(&chars, i) {
                      flush(&mut run, &mut spans, flags);
@@ -299,7 +301,7 @@ index 3cf17a3..4914dae 100644
                  flags[index] = true;
                  i += 1;
                  continue;
-@@ -1166,6 +1327,220 @@ mod tests {
+@@ -1261,6 +1423,220 @@ mod tests {
          );
      }
  
@@ -521,10 +523,10 @@ index 3cf17a3..4914dae 100644
      fn the_last_closer_answers_what_a_search_ahead_did() {
          // The search each opener used to run, to check the shortcut against.
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 62295c8..8f8b831 100644
+index ed45481..1c7e93a 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1787,7 +1787,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1812,7 +1812,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                  .map(|wrap| {
                      let format =
                          egui::TextFormat::simple(theme::regular(BODY_SIZE), palette.text);
@@ -533,7 +535,7 @@ index 62295c8..8f8b831 100644
                          .0
                          .size()
                          .y
-@@ -1894,16 +1894,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1919,16 +1919,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                      palette.text,
                                  );
                                  let composer_rtl = crate::bidi::base_rtl(&app.composer);
@@ -553,7 +555,7 @@ index 62295c8..8f8b831 100644
                                      clusters = found;
                                      galley
                                  };
-@@ -1982,12 +1978,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2007,12 +2003,12 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                                      output.galley_pos,
                                      output.galley.size(),
                                  );
@@ -568,7 +570,7 @@ index 62295c8..8f8b831 100644
                                  )
                                  .0
                                  .size()
-@@ -2312,6 +2308,35 @@ pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
+@@ -2363,6 +2359,35 @@ pub(crate) fn scroll_metrics_id(chat: &ChatId) -> egui::Id {
      egui::Id::unique(("message-scroll-metrics", chat))
  }
  
