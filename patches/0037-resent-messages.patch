@@ -1,0 +1,779 @@
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 6ee215b..951647b 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -70,6 +70,8 @@ mod poll_history;
+ mod polls;
+ mod prefetch;
+ mod quote_recovery;
++/// Patched build.
++mod resends;
+ mod star_recovery;
+ mod statuses;
+ mod sticker_pace;
+@@ -1422,6 +1424,8 @@ pub async fn run(
+         arrivals: Default::default(),
+         catch_up: None,
+         quote_recovery: Default::default(),
++        resends: Default::default(),
++        raw_nodes: None,
+         forward_queue: None,
+     };
+     worker.load_state();
+@@ -1795,6 +1799,8 @@ struct UiEvents {
+     sender: mpsc::UnboundedSender<RuntimeEvent>,
+     /// Patched build: where incoming messages are kept until filed.
+     arrivals: Option<Arc<crate::archive::arrivals::Arrivals>>,
++    /// Patched build: marks messages their sender sent again.
++    resends: Arc<resends::Resends>,
+     generation: u64,
+     /// The account session this connection belongs to: its events reach the
+     /// worker only while that session is still the worker's.
+@@ -1803,6 +1809,12 @@ struct UiEvents {
+ 
+ impl wa_events::EventHandler for UiEvents {
+     fn handle_event(&self, event: Arc<wa_events::Event>) {
++        // Patched build: raw stanzas are read here, before their messages
++        // are decrypted, and go no further. See `resends`.
++        if let wa_events::Event::RawNode(stanza) = event.as_ref() {
++            self.resends.note(stanza);
++            return;
++        }
+         // Patched build: kept before the queue holds it.
+         if let Some(store) = &self.arrivals {
+             arrivals::keep(store, &event);
+@@ -1965,6 +1977,11 @@ struct Worker {
+     catch_up: Option<catch_up::CatchUp>,
+     /// Patched build: asks the phone for quoted messages never filed.
+     quote_recovery: quote_recovery::State,
++    /// Patched build: messages their sender sent again, read off the raw
++    /// stanza. See `resends`.
++    resends: Arc<resends::Resends>,
++    /// Patched build: keeps the library handing over raw stanzas.
++    raw_nodes: Option<whatsapp_rust::RawNodeLease>,
+     /// Patched build: tells the stall guard the loop came round, and what
+     /// it handles. See `crate::stall_guard`.
+     heartbeat: crate::stall_guard::Heartbeat,
+@@ -3896,6 +3913,7 @@ impl Worker {
+             .with_event_handler(UiEvents {
+                 sender,
+                 arrivals: self.arrivals.store(),
++                resends: Arc::clone(&self.resends),
+                 generation: self.privacy_generation,
+                 session: self.account_session,
+             })
+@@ -3904,7 +3922,10 @@ impl Worker {
+         match bot {
+             Ok(bot) => {
+                 let handle = bot.spawn();
+-                self.client = Some(handle.client());
++                let client = handle.client();
++                // Patched build: see `resends`.
++                self.raw_nodes = Some(client.acquire_raw_node_forwarding());
++                self.client = Some(client);
+                 self.handle = Some(handle);
+                 self.set_status(LinkStatus::Connecting);
+             }
+@@ -5076,6 +5097,12 @@ impl Worker {
+                     if self.quote_answer(&inbound.message, &inbound.info) {
+                         continue;
+                     }
++                    // Patched build: see `resends`.
++                    if self.resends.take(inbound.info.id.as_str())
++                        && self.hold_resend(&inbound.message, &inbound.info)
++                    {
++                        continue;
++                    }
+                     self.ingest(&inbound.message, &inbound.info);
+                 }
+                 // Patched build: see `catch_up`.
+@@ -6912,6 +6939,15 @@ impl Worker {
+             message.content.keep_local_paths(&existing.content);
+             keep_live_location_notice(&mut message.content, existing);
+         }
++        // Patched build: a message that fills a "Waiting for this message"
++        // placeholder keeps the placeholder's time. Its sender sent it again
++        // because this device could not open it, and that copy carries the
++        // time it was sent again, which would bring an old chat to the top.
++        if let Some(existing) = &existing
++            && existing.content.is_placeholder()
++        {
++            message.timestamp = existing.timestamp;
++        }
+         // A message of ours about to be sent is stored with a note of its
+         // send, so one cut off can be offered again.
+         let sending = message.from_me && message.status == Delivery::Pending;
+@@ -23249,6 +23285,8 @@ mod receipt_tests {
+             arrivals: Default::default(),
+             catch_up: None,
+             quote_recovery: Default::default(),
++            resends: Default::default(),
++            raw_nodes: None,
+             forward_queue: None,
+         };
+         worker.archive.set_meta("me_pn", ME).unwrap();
+@@ -29352,6 +29390,7 @@ mod chat_removal_tests {
+         let old = UiEvents {
+             sender: sender.clone(),
+             arrivals: None,
++            resends: Default::default(),
+             generation: 0,
+             session: worker.account_session,
+         };
+@@ -29385,6 +29424,7 @@ mod chat_removal_tests {
+         let current = UiEvents {
+             sender,
+             arrivals: None,
++            resends: Default::default(),
+             generation: 1,
+             session: worker.account_session,
+         };
+diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
+index 58f2592..5f11e62 100644
+--- a/src/backend/worker/arrivals.rs
++++ b/src/backend/worker/arrivals.rs
+@@ -258,6 +258,22 @@ impl Worker {
+         }
+     }
+ 
++    /// Patched build: keeps a message held back from filing (see
++    /// `quote_recovery`) past its batch's commit, so a quit or crash before
++    /// it is filed leaves it for the next start.
++    pub(super) fn keep_held_arrival(&mut self, info: &MessageInfo) {
++        let key = key_of(info);
++        self.arrivals.handled.retain(|handled| *handled != key);
++    }
++
++    /// Patched build: a held message was filed, or let go: it is forgotten
++    /// once the archive commits.
++    pub(super) fn release_held_arrival(&mut self, info: &MessageInfo) {
++        if self.arrivals.store.is_some() {
++            self.arrivals.handled.push(key_of(info));
++        }
++    }
++
+     fn forget_arrivals(&self, keys: &[Key]) {
+         if let Some(store) = &self.arrivals.store
+             && let Err(error) = store.forget(keys)
+@@ -389,6 +405,28 @@ mod tests {
+         assert_eq!(store.count(), 0);
+     }
+ 
++    /// Patched build: a message held for the phone's record (see
++    /// `quote_recovery`) stays kept past its batch's commit until it is filed.
++    #[tokio::test]
++    async fn a_held_message_stays_kept_until_it_is_filed() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        worker.load_arrivals(Some(Arrivals::in_memory()));
++        let store = worker.arrivals.store().unwrap();
++        let event = messages(vec![
++            inbound("A1", "one", 1_000),
++            inbound("A2", "two", 1_001),
++        ]);
++        keep(&store, &event);
++        worker.arrivals_handled(&event);
++        let held = inbound("A1", "one", 1_000);
++        worker.hold_copy(PEER.into(), &held.message, &held.info);
++        worker.arrivals_committed(true);
++        assert_eq!(store.count(), 1, "kept while held");
++        worker.file_held_quotes(true);
++        assert_eq!(store.count(), 0, "forgotten once filed");
++        assert!(worker.archive.message(PEER, "A1").unwrap().is_some());
++    }
++
+     #[tokio::test]
+     async fn a_held_message_is_kept_before_it_is_confirmed() {
+         let store = Arc::new(Arrivals::in_memory());
+diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
+index b96593c..5d1c980 100644
+--- a/src/backend/worker/quote_recovery.rs
++++ b/src/backend/worker/quote_recovery.rs
+@@ -19,12 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
+-use whatsapp_rust::prelude::{Jid, MessageField, wa};
++use whatsapp_rust::prelude::{Jid, MessageExt, MessageField, wa};
+ use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+ use whatsapp_rust::wacore_binary::jid::JidExt;
+ use whatsapp_rust::waproto::protobuf::Message as _;
+ 
+-use super::{Event, LinkStatus, ParsedHistory, Worker, parse_conversation};
++use super::{
++    Event, LinkStatus, ParsedHistory, Worker, classify, message_target, parse_conversation,
++};
+ use crate::archive::MissingOriginal;
+ use crate::model::Message;
+ 
+@@ -40,6 +42,10 @@ const ASKS_PER_RUN: usize = 100;
+ const ARRIVAL_GRACE: Duration = Duration::from_secs(30);
+ /// How long the library's copy waits for the phone's record.
+ const HOLD: Duration = Duration::from_secs(20);
++/// Patched build: requests for the records of copies sent again, sent at
++/// once and then per five-second tick. A copy waits `HOLD` at most for its
++/// turn, and is filed as it came when its turn does not come by then.
++const RESEND_ASKS_PER_TICK: usize = 5;
+ /// `meta` key: every message asked for, with when, as JSON.
+ const ASKED: &str = "quote_recovery_asked_v1";
+ 
+@@ -55,6 +61,14 @@ pub(super) struct State {
+     held: HashMap<String, (Instant, Arc<wa::Message>, MessageInfo)>,
+     /// Filed from the phone's record in this run.
+     answered: HashSet<String>,
++    /// Patched build: held copies their sender sent again (see `resends`),
++    /// by id. Unlike a quoted original, one is never dropped: it is filed as
++    /// it came when the phone's record cannot be.
++    resent: HashSet<String>,
++    /// Patched build: held copies sent again whose record is not asked for
++    /// yet, by id, oldest first, and the requests sent since the last tick.
++    resend_queue: VecDeque<String>,
++    resend_asks: usize,
+     swept: bool,
+     sent: usize,
+ }
+@@ -99,6 +113,9 @@ impl Worker {
+     /// held copies whose record never came, and asks for a few originals.
+     pub(super) fn pump_quote_recovery(&mut self) {
+         self.file_held_quotes(false);
++        // Patched build: see `hold_resend`.
++        self.quote_recovery.resend_asks = 0;
++        self.ask_for_resends();
+         if !matches!(self.status, LinkStatus::Connected) || self.syncing {
+             return;
+         }
+@@ -224,10 +241,29 @@ impl Worker {
+     pub(super) fn quote_answer(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) -> bool {
+         let id = info.id.as_str();
+         if self.quote_recovery.waiting.contains_key(id) {
++            // Patched build: a copy sent again stays held as it came, with its
++            // own wait; another copy, such as the library's of the phone's
++            // answer, adds nothing. It must not forget the held one's arrival.
++            if self.quote_recovery.resent.contains(id) {
++                if self
++                    .quote_recovery
++                    .held
++                    .get(id)
++                    .is_some_and(|(_, _, held)| {
++                        held.source.chat == info.source.chat
++                            && held.source.sender == info.source.sender
++                    })
++                {
++                    self.keep_held_arrival(info);
++                }
++                return true;
++            }
+             self.quote_recovery.held.insert(
+                 id.to_owned(),
+                 (Instant::now(), message.clone(), info.clone()),
+             );
++            // Patched build: kept until filed (see `arrivals`).
++            self.keep_held_arrival(info);
+             return true;
+         }
+         if info.unavailable_request_id.is_some() && self.quote_recovery.answered.contains(id) {
+@@ -256,9 +292,20 @@ impl Worker {
+                     continue;
+                 };
+                 if let Some(chat) = self.quote_recovery.waiting.remove(&id) {
+-                    self.quote_recovery.held.remove(&id);
++                    let held = self.quote_recovery.held.remove(&id);
+                     self.quote_recovery.answered.insert(id.clone());
++                    // Patched build: see `file_resent`.
++                    if self.quote_recovery.resent.remove(&id) {
++                        if let Some((_, message, info)) = held {
++                            self.file_resent(&chat, &message, info, &record);
++                        }
++                        continue;
++                    }
+                     self.file_quote_record(&chat, &id, record);
++                    // Patched build: the held copy is not filed.
++                    if let Some((_, _, info)) = held {
++                        self.release_held_arrival(&info);
++                    }
+                 }
+             }
+         }
+@@ -283,6 +330,35 @@ impl Worker {
+         log::info!("filed a quoted message the phone sent again");
+     }
+ 
++    /// Patched build: files a copy sent again as a message that just came,
++    /// at the time the phone's record says it was first sent. So it counts
++    /// as unread, and is announced, only when the chat was not read past
++    /// that time, here or on the phone. A copy the record cannot date is
++    /// filed as it came.
++    fn file_resent(
++        &mut self,
++        chat: &str,
++        message: &Arc<wa::Message>,
++        mut info: MessageInfo,
++        record: &wa::WebMessageInfo,
++    ) {
++        self.release_held_arrival(&info);
++        let at = record.message_timestamp.unwrap_or(0) as i64;
++        if record.message.is_unset() {
++            log::info!("the phone has no copy of a message sent again; filed as it came");
++        } else if !self.archive.holds_by(chat, at).unwrap_or(false) {
++            // As for a quoted message: one filed before the chat's history
++            // would hide the gap above it.
++            log::info!("a message sent again predates the archive; filed as it came");
++        } else if let Some(first) = whatsapp_rust::wacore::time::from_secs(at)
++            .filter(|first| first.as_secs() < info.timestamp.as_secs())
++        {
++            info.timestamp = first;
++            log::info!("filed a message sent again at the time it was first sent");
++        }
++        self.in_one_commit(|worker| worker.ingest(message, &info));
++    }
++
+     fn file_record(&mut self, chat: &str, record: wa::WebMessageInfo) {
+         let mut entry = wa::HistorySyncMsg::default();
+         entry.message = MessageField::some(record);
+@@ -323,16 +399,127 @@ impl Worker {
+             .filter(|(_, (held, _, _))| all || held.elapsed() >= HOLD)
+             .map(|(id, _)| id.clone())
+             .collect();
++        if stale.is_empty() {
++            return;
++        }
++        // Patched build: in one commit, after which their arrivals are
++        // forgotten (see `arrivals`).
++        let batched = self.open_batch();
+         for id in stale {
+             let Some((_, message, info)) = self.quote_recovery.held.remove(&id) else {
+                 continue;
+             };
+             self.quote_recovery.waiting.remove(&id);
++            let resent = self.quote_recovery.resent.remove(&id);
+             self.quote_recovery.answered.insert(id);
+-            self.in_one_commit(|worker| worker.ingest(&message, &info));
+-            log::info!("filed a quoted message the phone sent again, at an estimated time");
++            self.release_held_arrival(&info);
++            self.ingest(&message, &info);
++            if resent {
++                log::info!("the phone did not answer for a message sent again; filed as it came");
++            } else {
++                log::info!("filed a quoted message the phone sent again, at an estimated time");
++            }
++        }
++        let committed = self.close_batch_committed(batched);
++        self.arrivals_committed(committed);
++    }
++
++    /// Patched build: holds a copy its sender sent again (see `resends`)
++    /// whose original was never filed here, and asks the phone for its
++    /// record, which carries the time it was first sent. The copy carries
++    /// the time it was sent again, so filed as it came it would show as a
++    /// new message. Returns whether it was held; the caller files it
++    /// otherwise.
++    pub(super) fn hold_resend(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) -> bool {
++        if self.client.is_none() {
++            return false;
++        }
++        let Some(chat) = self.resend_to_hold(message, info) else {
++            return false;
++        };
++        self.hold_copy(chat, message, info);
++        self.ask_for_resends();
++        true
++    }
++
++    /// Patched build: asks the phone for the records of held copies sent
++    /// again, `RESEND_ASKS_PER_TICK` between ticks, so a burst of them does
++    /// not send a request each at once.
++    fn ask_for_resends(&mut self) {
++        let Some(client) = self.client.clone() else {
++            return;
++        };
++        for request in self.resends_to_ask() {
++            log::info!("a message was sent again; asking the phone when it was first sent");
++            let client = client.clone();
++            let request = Arc::new(request);
++            tokio::spawn(async move {
++                if client
++                    .send_pdo_placeholder_resend_request(&request)
++                    .await
++                    .is_err()
++                {
++                    log::info!("could not ask the phone about a message sent again");
++                }
++            });
+         }
+     }
++
++    /// The held copies sent again whose turn to be asked for has come,
++    /// oldest first. Each one's `HOLD` starts again as it is asked for; one
++    /// filed while it waited is passed over.
++    fn resends_to_ask(&mut self) -> Vec<MessageInfo> {
++        let mut requests = Vec::new();
++        while self.quote_recovery.resend_asks < RESEND_ASKS_PER_TICK {
++            let Some(id) = self.quote_recovery.resend_queue.pop_front() else {
++                break;
++            };
++            let Some((held, _, info)) = self.quote_recovery.held.get_mut(&id) else {
++                continue;
++            };
++            *held = Instant::now();
++            requests.push(info.clone());
++            self.quote_recovery.resend_asks += 1;
++        }
++        requests
++    }
++
++    /// The chat a copy sent again would be held for, or `None` when it is
++    /// filed at once: only a visible message is worth asking for (an edit, a
++    /// deletion or a reaction files under the message it names), and a
++    /// placeholder it fills keeps its own time.
++    fn resend_to_hold(&self, message: &Arc<wa::Message>, info: &MessageInfo) -> Option<String> {
++        let id = info.id.as_str();
++        if info.unavailable_request_id.is_some()
++            || info.source.chat.is_status_broadcast()
++            || self.quote_recovery.waiting.contains_key(id)
++            || self.quote_recovery.answered.contains(id)
++            || classify(message).is_none()
++            || message_target(message.get_base_message()).is_some()
++        {
++            return None;
++        }
++        let chat = self.message_chat(info)?;
++        matches!(self.archive.message(&chat, id), Ok(None)).then_some(chat)
++    }
++
++    /// Holds a copy sent again for the phone's record, or for `HOLD`, kept
++    /// until it is filed (see `arrivals`), and queues its request.
++    pub(super) fn hold_copy(
++        &mut self,
++        chat: String,
++        message: &Arc<wa::Message>,
++        info: &MessageInfo,
++    ) {
++        let id = info.id.as_str().to_owned();
++        self.quote_recovery.waiting.insert(id.clone(), chat);
++        self.quote_recovery
++            .held
++            .insert(id.clone(), (Instant::now(), message.clone(), info.clone()));
++        self.quote_recovery.resent.insert(id.clone());
++        self.quote_recovery.resend_queue.push_back(id);
++        self.keep_held_arrival(info);
++    }
+ }
+ 
+ #[cfg(test)]
+@@ -505,4 +692,146 @@ mod tests {
+         assert_eq!(worker.quote_recovery.queue.len(), 1);
+         assert_eq!(worker.quote_recovery.queue[0].1.id, "LOST");
+     }
++
++    /// A copy of `id` its sender sent again, stamped `at`.
++    fn copy_sent_again(id: &str, at: i64) -> MessageInfo {
++        MessageInfo {
++            id: id.into(),
++            source: MessageSource {
++                chat: PEER.parse().unwrap(),
++                sender: PEER.parse().unwrap(),
++                ..Default::default()
++            },
++            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
++            ..Default::default()
++        }
++    }
++
++    /// Holds `LATE`, sent again at 9,000, as `hold_resend` would.
++    fn hold_late(worker: &mut Worker) {
++        worker.file_record(PEER, record("OLD", 1_000, "earlier"));
++        let copy = Arc::new(wa::Message::text("late words"));
++        let info = copy_sent_again("LATE", 9_000);
++        let chat = worker.resend_to_hold(&copy, &info).expect("held");
++        worker.hold_copy(chat, &copy, &info);
++        assert_eq!(text(worker, "LATE"), None, "held for the phone's record");
++    }
++
++    #[tokio::test]
++    async fn a_message_sent_again_is_filed_at_the_phones_time() {
++        let mut worker = linked();
++        hold_late(&mut worker);
++        // The library's copy of the phone's answer changes nothing.
++        let mut copy = copy_sent_again("LATE", 9_000);
++        copy.unavailable_request_id = Some("request".into());
++        assert!(worker.quote_answer(&Arc::new(wa::Message::text("other words")), &copy));
++        let info = from_phone(&worker);
++        assert!(!worker.quote_answer(&response(&[record("LATE", 4_000, "late words")]), &info));
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 4_000)));
++        assert!(worker.quote_recovery.held.is_empty());
++        assert!(worker.quote_recovery.resent.is_empty());
++        // Read neither here nor on the phone: unread, as it is there.
++        assert_eq!(worker.archive.chat(PEER).unwrap().unwrap().unread, 1);
++        worker.file_held_quotes(true);
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 4_000)));
++    }
++
++    #[tokio::test]
++    async fn a_message_sent_again_into_a_chat_read_past_it_is_not_unread() {
++        let mut worker = linked();
++        hold_late(&mut worker);
++        worker.archive.mark_read_through(PEER, 5_000).unwrap();
++        let info = from_phone(&worker);
++        worker.quote_answer(&response(&[record("LATE", 4_000, "late words")]), &info);
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 4_000)));
++        assert_eq!(worker.archive.chat(PEER).unwrap().unwrap().unread, 0);
++    }
++
++    #[tokio::test]
++    async fn requests_for_messages_sent_again_are_paced() {
++        let mut worker = linked();
++        let copy = Arc::new(wa::Message::text("words"));
++        for n in 0..7 {
++            let info = copy_sent_again(&format!("AGAIN{n}"), 9_000);
++            let chat = worker.resend_to_hold(&copy, &info).expect("held");
++            worker.hold_copy(chat, &copy, &info);
++        }
++        let ids = |requests: Vec<MessageInfo>| {
++            requests
++                .into_iter()
++                .map(|info| info.id.to_string())
++                .collect::<Vec<_>>()
++        };
++        assert_eq!(
++            ids(worker.resends_to_ask()),
++            ["AGAIN0", "AGAIN1", "AGAIN2", "AGAIN3", "AGAIN4"]
++        );
++        assert!(
++            worker.resends_to_ask().is_empty(),
++            "the rest wait for a tick"
++        );
++        // One whose turn did not come within `HOLD` is filed as it came.
++        worker.quote_recovery.held.get_mut("AGAIN5").unwrap().0 -= HOLD;
++        worker.file_held_quotes(false);
++        assert!(worker.archive.message(PEER, "AGAIN5").unwrap().is_some());
++        assert!(worker.archive.message(PEER, "AGAIN6").unwrap().is_none());
++        worker.quote_recovery.resend_asks = 0;
++        assert_eq!(ids(worker.resends_to_ask()), ["AGAIN6"]);
++    }
++
++    #[tokio::test]
++    async fn a_message_sent_again_the_phone_has_no_copy_of_is_filed_as_it_came() {
++        let mut worker = linked();
++        hold_late(&mut worker);
++        let mut empty = record("LATE", 4_000, "");
++        empty.message = Default::default();
++        let info = from_phone(&worker);
++        worker.quote_answer(&response(&[empty]), &info);
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 9_000)));
++    }
++
++    #[tokio::test]
++    async fn a_message_sent_again_the_phone_never_answers_for_is_filed_as_it_came() {
++        let mut worker = linked();
++        hold_late(&mut worker);
++        worker.file_held_quotes(false);
++        assert_eq!(text(&worker, "LATE"), None, "still waiting for the record");
++        worker.file_held_quotes(true);
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 9_000)));
++        assert!(worker.quote_recovery.resent.is_empty());
++    }
++
++    #[tokio::test]
++    async fn only_a_new_visible_message_sent_again_is_held() {
++        let mut worker = linked();
++        worker.file_record(PEER, record("FILED", 1_000, "here"));
++        let copy = Arc::new(wa::Message::text("here"));
++        assert_eq!(
++            worker.resend_to_hold(&copy, &copy_sent_again("FILED", 9_000)),
++            None
++        );
++        let empty = Arc::new(wa::Message::default());
++        assert_eq!(
++            worker.resend_to_hold(&empty, &copy_sent_again("EMPTY", 9_000)),
++            None
++        );
++    }
++
++    #[tokio::test]
++    async fn a_message_filling_a_placeholder_keeps_its_time() {
++        use whatsapp_rust::types::events::{DecryptFailMode, UnavailableType};
++        let mut worker = linked();
++        worker.ingest_undecryptable(
++            &copy_sent_again("LATE", 4_000),
++            UnavailableType::Unknown,
++            DecryptFailMode::Show,
++        );
++        let copy = Arc::new(wa::Message::text("late words"));
++        let again = copy_sent_again("LATE", 9_000);
++        assert_eq!(worker.resend_to_hold(&copy, &again), None);
++        worker.ingest(&copy, &again);
++        assert_eq!(text(&worker, "LATE"), Some(("late words".into(), 4_000)));
++        let chat = worker.archive.chat(PEER).unwrap().unwrap();
++        assert!(chat.last_activity < 9_000, "{}", chat.last_activity);
++    }
+ }
+diff --git a/src/backend/worker/resends.rs b/src/backend/worker/resends.rs
+new file mode 100644
+index 0000000..d313ffe
+--- /dev/null
++++ b/src/backend/worker/resends.rs
+@@ -0,0 +1,165 @@
++//! Patched build: messages their sender sent again.
++//!
++//! A message this device could not open is asked for again, and the
++//! sender's device sends it once it is next online, which can be days later.
++//! The server stamps that copy with the time it was sent again. When the
++//! original left a "Waiting for this message" placeholder here, the copy
++//! fills it and keeps its time (`Worker::archive_message`). When it left
++//! nothing, say because the app was closed before it was filed, the copy
++//! used to arrive as a new message: today's time, unread and announced,
++//! though the phone shows it days earlier.
++//!
++//! A copy sent again says so on its `<enc>` (`count`), which only the raw
++//! stanza shows. So the stanza is read as it comes in (`Resends::note`),
++//! before the message is decrypted and reaches the worker, and the worker
++//! holds such a copy while the phone is asked for its own record, which
++//! carries the time it was first sent (`Worker::hold_resend`, alongside
++//! `quote_recovery`, which asks the same way).
++
++use std::collections::HashMap;
++use std::sync::Mutex;
++use std::time::{Duration, Instant};
++
++use whatsapp_rust::wacore_binary::{NodeRef, OwnedNodeRef};
++
++/// How long a mark waits for its message: the stanza is decrypted and
++/// handed over within moments, so anything older belongs to a message that
++/// never came out.
++const REMEMBER: Duration = Duration::from_secs(10 * 60);
++
++/// Ids of messages their sender sent again, with when that was seen.
++#[derive(Default)]
++pub(super) struct Resends {
++    sent_again: Mutex<HashMap<String, Instant>>,
++}
++
++impl Resends {
++    /// Reads one raw stanza and marks its message when it was sent again.
++    pub(super) fn note(&self, stanza: &OwnedNodeRef) {
++        if stanza.tag() != "message" {
++            return;
++        }
++        if let Some(id) = sent_again(stanza.get()) {
++            self.mark(id, Instant::now());
++        }
++    }
++
++    fn mark(&self, id: String, at: Instant) {
++        let Ok(mut sent_again) = self.sent_again.lock() else {
++            return;
++        };
++        sent_again.retain(|_, seen| at.saturating_duration_since(*seen) < REMEMBER);
++        sent_again.insert(id, at);
++    }
++
++    /// Whether the message `id` was sent again; the mark is used up.
++    pub(super) fn take(&self, id: &str) -> bool {
++        self.sent_again
++            .lock()
++            .ok()
++            .and_then(|mut sent_again| sent_again.remove(id))
++            .is_some_and(|seen| seen.elapsed() < REMEMBER)
++    }
++}
++
++/// The id of a `<message>` stanza whose `<enc>` for this device says it was
++/// sent again: a direct `<enc>` child, or one under `<participants><to>`.
++/// Only this device's copies reach it, so any count names ours.
++fn sent_again(stanza: &NodeRef<'_>) -> Option<String> {
++    if stanza.tag.as_ref() != "message" {
++        return None;
++    }
++    let per_device = stanza
++        .get_optional_child("participants")
++        .into_iter()
++        .flat_map(|participants| participants.get_children_by_tag("to"))
++        .flat_map(|to| to.get_children_by_tag("enc"));
++    let again = stanza
++        .get_children_by_tag("enc")
++        .chain(per_device)
++        .any(|enc| {
++            enc.attrs()
++                .optional_string("count")
++                .and_then(|count| count.parse::<u32>().ok())
++                .is_some_and(|count| count > 0)
++        });
++    if !again {
++        return None;
++    }
++    stanza
++        .attrs()
++        .optional_string("id")
++        .map(|id| id.into_owned())
++        .filter(|id| !id.is_empty())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use whatsapp_rust::wacore_binary::Node;
++    use whatsapp_rust::wacore_binary::builder::NodeBuilder;
++
++    fn enc(count: Option<&str>) -> Node {
++        let enc = NodeBuilder::new("enc").attr("v", "2").attr("type", "msg");
++        match count {
++            Some(count) => enc.attr("count", count),
++            None => enc,
++        }
++        .build()
++    }
++
++    fn message(id: &str, children: Vec<Node>) -> Node {
++        NodeBuilder::new("message")
++            .attr("id", id)
++            .attr("from", "120363000000000000@g.us")
++            .children(children)
++            .build()
++    }
++
++    #[test]
++    fn a_copy_sent_again_is_marked() {
++        let node = message("SENT-AGAIN", vec![enc(Some("1"))]);
++        assert_eq!(sent_again(&node.as_node_ref()), Some("SENT-AGAIN".into()));
++    }
++
++    #[test]
++    fn a_first_copy_is_not_marked() {
++        let node = message("FIRST", vec![enc(None)]);
++        assert_eq!(sent_again(&node.as_node_ref()), None);
++        let node = message("ZERO", vec![enc(Some("0"))]);
++        assert_eq!(sent_again(&node.as_node_ref()), None);
++    }
++
++    #[test]
++    fn a_copy_addressed_to_this_device_is_read_too() {
++        let to = NodeBuilder::new("to")
++            .attr("jid", "15550000000:3@s.whatsapp.net")
++            .children([enc(Some("2"))])
++            .build();
++        let participants = NodeBuilder::new("participants").children([to]).build();
++        let node = message("FANNED-OUT", vec![participants]);
++        assert_eq!(sent_again(&node.as_node_ref()), Some("FANNED-OUT".into()));
++    }
++
++    #[test]
++    fn other_stanzas_are_not_marked() {
++        let node = NodeBuilder::new("receipt")
++            .attr("id", "RECEIPT")
++            .children([enc(Some("1"))])
++            .build();
++        assert_eq!(sent_again(&node.as_node_ref()), None);
++    }
++
++    #[test]
++    fn a_mark_is_used_once_and_goes_stale() {
++        let resends = Resends::default();
++        resends.mark("ID".into(), Instant::now());
++        assert!(resends.take("ID"));
++        assert!(!resends.take("ID"));
++        let Some(long_ago) = Instant::now().checked_sub(REMEMBER + Duration::from_secs(1)) else {
++            return;
++        };
++        resends.mark("OLD".into(), long_ago);
++        assert!(!resends.take("OLD"));
++    }
++}
