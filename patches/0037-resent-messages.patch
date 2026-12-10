@@ -1,17 +1,17 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index bac0808..2fb7ca5 100644
+index 6ee215b..951647b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -67,6 +67,8 @@ mod poll_history;
+@@ -70,6 +70,8 @@ mod poll_history;
  mod polls;
  mod prefetch;
  mod quote_recovery;
 +/// Patched build.
 +mod resends;
  mod star_recovery;
+ mod statuses;
  mod sticker_pace;
- mod stickers;
-@@ -1137,6 +1139,8 @@ pub async fn run(
+@@ -1422,6 +1424,8 @@ pub async fn run(
          arrivals: Default::default(),
          catch_up: None,
          quote_recovery: Default::default(),
@@ -20,7 +20,7 @@ index bac0808..2fb7ca5 100644
          forward_queue: None,
      };
      worker.load_state();
-@@ -1499,6 +1503,8 @@ struct UiEvents {
+@@ -1795,6 +1799,8 @@ struct UiEvents {
      sender: mpsc::UnboundedSender<RuntimeEvent>,
      /// Patched build: where incoming messages are kept until filed.
      arrivals: Option<Arc<crate::archive::arrivals::Arrivals>>,
@@ -29,7 +29,7 @@ index bac0808..2fb7ca5 100644
      generation: u64,
      /// The account session this connection belongs to: its events reach the
      /// worker only while that session is still the worker's.
-@@ -1507,6 +1513,12 @@ struct UiEvents {
+@@ -1803,6 +1809,12 @@ struct UiEvents {
  
  impl wa_events::EventHandler for UiEvents {
      fn handle_event(&self, event: Arc<wa_events::Event>) {
@@ -42,7 +42,7 @@ index bac0808..2fb7ca5 100644
          // Patched build: kept before the queue holds it.
          if let Some(store) = &self.arrivals {
              arrivals::keep(store, &event);
-@@ -1652,6 +1664,11 @@ struct Worker {
+@@ -1965,6 +1977,11 @@ struct Worker {
      catch_up: Option<catch_up::CatchUp>,
      /// Patched build: asks the phone for quoted messages never filed.
      quote_recovery: quote_recovery::State,
@@ -54,7 +54,7 @@ index bac0808..2fb7ca5 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -3356,6 +3373,7 @@ impl Worker {
+@@ -3896,6 +3913,7 @@ impl Worker {
              .with_event_handler(UiEvents {
                  sender,
                  arrivals: self.arrivals.store(),
@@ -62,7 +62,7 @@ index bac0808..2fb7ca5 100644
                  generation: self.privacy_generation,
                  session: self.account_session,
              })
-@@ -3364,7 +3382,10 @@ impl Worker {
+@@ -3904,7 +3922,10 @@ impl Worker {
          match bot {
              Ok(bot) => {
                  let handle = bot.spawn();
@@ -74,7 +74,7 @@ index bac0808..2fb7ca5 100644
                  self.handle = Some(handle);
                  self.set_status(LinkStatus::Connecting);
              }
-@@ -4469,6 +4490,12 @@ impl Worker {
+@@ -5076,6 +5097,12 @@ impl Worker {
                      if self.quote_answer(&inbound.message, &inbound.info) {
                          continue;
                      }
@@ -87,7 +87,7 @@ index bac0808..2fb7ca5 100644
                      self.ingest(&inbound.message, &inbound.info);
                  }
                  // Patched build: see `catch_up`.
-@@ -6276,6 +6303,15 @@ impl Worker {
+@@ -6912,6 +6939,15 @@ impl Worker {
              message.content.keep_local_paths(&existing.content);
              keep_live_location_notice(&mut message.content, existing);
          }
@@ -103,7 +103,7 @@ index bac0808..2fb7ca5 100644
          // A message of ours about to be sent is stored with a note of its
          // send, so one cut off can be offered again.
          let sending = message.from_me && message.status == Delivery::Pending;
-@@ -21175,6 +21211,8 @@ mod receipt_tests {
+@@ -23249,6 +23285,8 @@ mod receipt_tests {
              arrivals: Default::default(),
              catch_up: None,
              quote_recovery: Default::default(),
@@ -112,7 +112,7 @@ index bac0808..2fb7ca5 100644
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-@@ -27003,6 +27041,7 @@ mod chat_removal_tests {
+@@ -29352,6 +29390,7 @@ mod chat_removal_tests {
          let old = UiEvents {
              sender: sender.clone(),
              arrivals: None,
@@ -120,7 +120,7 @@ index bac0808..2fb7ca5 100644
              generation: 0,
              session: worker.account_session,
          };
-@@ -27036,6 +27075,7 @@ mod chat_removal_tests {
+@@ -29385,6 +29424,7 @@ mod chat_removal_tests {
          let current = UiEvents {
              sender,
              arrivals: None,
@@ -129,784 +129,45 @@ index bac0808..2fb7ca5 100644
              session: worker.account_session,
          };
 diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
-index 455bbd4..bde9544 100644
+index b96593c..3e3554c 100644
 --- a/src/backend/worker/quote_recovery.rs
 +++ b/src/backend/worker/quote_recovery.rs
-@@ -1,508 +1,690 @@
--//! Patched build: asks the phone, by id, for a message a reply quotes but the
--//! archive never filed.
--//!
--//! A message lost on its way to the archive (see `archive::arrivals`) is not
--//! sent again by WhatsApp, and asking the phone for a chat's history brings
--//! back nothing it already delivered here. A reply to such a message still
--//! names it, though, and the phone gives a message back by id when asked as
--//! WhatsApp asks for one this device could not open (a placeholder resend).
--//! The phone answers twice: the library's copy, which carries the time we
--//! gave the request, and the phone's own record with its real time. The
--//! record is filed as history; the copy is held for a while and filed at the
--//! estimated time only should the record never come.
--//!
--//! On the first connection after a start, replies from the last fortnight
--//! are checked, and each new reply to a missing message is checked after a
--//! short wait. Each message is asked for once (`ASKED`), a few at a time.
--
--use std::collections::{HashMap, HashSet, VecDeque};
--use std::sync::Arc;
--use std::time::{Duration, Instant};
--
+@@ -19,12 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
+ use std::sync::Arc;
+ use std::time::{Duration, Instant};
+ 
 -use whatsapp_rust::prelude::{Jid, MessageField, wa};
--use whatsapp_rust::types::message::{MessageInfo, MessageSource};
--use whatsapp_rust::wacore_binary::jid::JidExt;
--use whatsapp_rust::waproto::buffa::Message as _;
--
--use super::{Event, LinkStatus, ParsedHistory, Worker, parse_conversation};
--use crate::archive::MissingOriginal;
--use crate::model::Message;
--
--/// How far back replies are checked: the phone answers for two weeks.
--const LOOK_BACK: i64 = 14 * 24 * 60 * 60;
--/// The most replies one check finds.
--const SWEEP_LIMIT: usize = 50;
--/// Asks sent per five-second tick, and per run.
--const ASKS_PER_TICK: usize = 2;
--const ASKS_PER_RUN: usize = 100;
--/// How long a new reply waits before its original is asked for: it may
--/// still be on its way.
--const ARRIVAL_GRACE: Duration = Duration::from_secs(30);
--/// How long the library's copy waits for the phone's record.
--const HOLD: Duration = Duration::from_secs(20);
--/// `meta` key: every message asked for, with when, as JSON.
--const ASKED: &str = "quote_recovery_asked_v1";
--
--#[derive(Default)]
--pub(super) struct State {
--    /// Asked for in this run or an earlier one, by `chat id`, with when.
--    asked: Option<HashMap<String, i64>>,
--    queue: VecDeque<(Instant, MissingOriginal)>,
--    queued: HashSet<String>,
--    /// Asked in this run and not answered, by message id: its chat.
--    waiting: HashMap<String, String>,
--    /// The library's copies of answers, held for the phone's record.
--    held: HashMap<String, (Instant, Arc<wa::Message>, MessageInfo)>,
--    /// Filed from the phone's record in this run.
--    answered: HashSet<String>,
--    swept: bool,
--    sent: usize,
--}
--
--fn key(chat: &str, id: &str) -> String {
--    format!("{chat} {id}")
--}
--
--impl Worker {
--    /// Checks a newly filed reply: its original asked for after a while if
--    /// it is not filed by then.
--    pub(super) fn note_quoted_original(&mut self, chat: &str, message: &Message) {
--        let Some(quoted) = &message.quoted else {
--            return;
--        };
--        if quoted.id.is_empty()
--            || quoted.chat.as_deref().is_some_and(|other| other != chat)
--            || chat.ends_with("@broadcast")
--            || chat.ends_with("@newsletter")
--            || matches!(self.archive.message(chat, &quoted.id), Ok(Some(_)) | Err(_))
--        {
--            return;
--        }
--        self.queue_original(
--            Instant::now() + ARRIVAL_GRACE,
--            MissingOriginal {
--                chat: chat.to_owned(),
--                id: quoted.id.clone(),
--                sender: quoted.sender.clone(),
--                replied_at: message.timestamp,
--            },
--        );
--    }
--
--    fn queue_original(&mut self, due: Instant, gap: MissingOriginal) {
--        if self.quote_recovery.queued.insert(key(&gap.chat, &gap.id)) {
--            self.quote_recovery.queue.push_back((due, gap));
--        }
--    }
--
--    /// Runs on the five-second tick: checks the replies once per run, files
--    /// held copies whose record never came, and asks for a few originals.
--    pub(super) fn pump_quote_recovery(&mut self) {
--        self.file_held_quotes(false);
--        if !matches!(self.status, LinkStatus::Connected) || self.syncing {
--            return;
--        }
--        if !self.quote_recovery.swept {
--            self.quote_recovery.swept = true;
--            match self
--                .archive
--                .missing_originals(crate::util::now() - LOOK_BACK, SWEEP_LIMIT)
--            {
--                Ok(missing) => {
--                    let now = Instant::now();
--                    for gap in missing {
--                        self.queue_original(now, gap);
--                    }
--                }
--                Err(error) => log::warn!("could not look for missing quoted messages: {error}"),
--            }
--        }
--        let mut asked = 0;
--        while asked < ASKS_PER_TICK
--            && self.quote_recovery.sent < ASKS_PER_RUN
--            && self
--                .quote_recovery
--                .queue
--                .front()
--                .is_some_and(|(due, _)| *due <= Instant::now())
--        {
--            let Some((_, gap)) = self.quote_recovery.queue.pop_front() else {
--                break;
--            };
--            self.quote_recovery.queued.remove(&key(&gap.chat, &gap.id));
--            if self.ask_for_original(gap) {
--                asked += 1;
--            }
--        }
--    }
--
--    /// Asks the phone for one original unless it is filed, deleted here, or
--    /// was asked for before. Returns whether it asked.
--    fn ask_for_original(&mut self, gap: MissingOriginal) -> bool {
--        let Some(client) = self.client.clone() else {
--            return false;
--        };
--        if !matches!(self.archive.message(&gap.chat, &gap.id), Ok(None))
--            || self
--                .archive
--                .message_removed(&gap.chat, &gap.id)
--                .unwrap_or(true)
--        {
--            return false;
--        }
--        let Some(info) = self.original_request(&gap) else {
--            return false;
--        };
--        let archive = &self.archive;
--        let asked = self.quote_recovery.asked.get_or_insert_with(|| {
--            archive
--                .meta(ASKED)
--                .ok()
--                .flatten()
--                .and_then(|json| serde_json::from_str(&json).ok())
--                .unwrap_or_default()
--        });
--        let now = crate::util::now();
--        // Forgotten after the phone stops answering for them.
--        asked.retain(|_, at| now - *at < LOOK_BACK + 24 * 60 * 60);
--        if asked.contains_key(&key(&gap.chat, &gap.id)) {
--            return false;
--        }
--        asked.insert(key(&gap.chat, &gap.id), now);
--        if let Ok(json) = serde_json::to_string(&*asked)
--            && let Err(error) = self.archive.set_meta(ASKED, &json)
--        {
--            log::warn!("could not note a quoted message asked for: {error}");
--        }
--        self.quote_recovery
--            .waiting
--            .insert(gap.id.clone(), gap.chat.clone());
--        self.quote_recovery.sent += 1;
--        log::info!("asking the phone for a quoted message the archive lacks");
--        let info = Arc::new(info);
--        tokio::spawn(async move {
--            if client
--                .send_pdo_placeholder_resend_request(&info)
--                .await
--                .is_err()
--            {
--                log::info!("could not ask the phone for a quoted message");
--            }
--        });
--        true
--    }
--
--    /// The request for `gap`, under the time just before its reply: the
--    /// library's copy of the answer carries it.
--    fn original_request(&self, gap: &MissingOriginal) -> Option<MessageInfo> {
--        let chat: Jid = gap.chat.parse().ok()?;
--        let from_me = self.is_me(&gap.sender);
--        let sender: Jid = if from_me {
--            self.me().parse().ok()?
--        } else if chat.is_group() {
--            gap.sender.parse().ok()?
--        } else {
--            chat.clone()
--        };
--        Some(MessageInfo {
--            id: gap.id.as_str().into(),
--            source: MessageSource {
--                is_group: chat.is_group(),
--                chat,
--                sender,
--                is_from_me: from_me,
--                ..Default::default()
--            },
--            timestamp: whatsapp_rust::wacore::time::from_secs(gap.replied_at - 1)?,
--            ..Default::default()
--        })
--    }
--
--    /// Takes the answers to what was asked for out of a batch of messages.
--    /// Returns whether `message` is the library's copy of one, which the
--    /// caller then does not file.
--    pub(super) fn quote_answer(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) -> bool {
--        let id = info.id.as_str();
--        if self.quote_recovery.waiting.contains_key(id) {
--            self.quote_recovery.held.insert(
--                id.to_owned(),
--                (Instant::now(), message.clone(), info.clone()),
--            );
--            return true;
--        }
--        if info.unavailable_request_id.is_some() && self.quote_recovery.answered.contains(id) {
--            return true;
--        }
--        if info.source.is_from_me
--            && info.source.sender.device == 0
--            && let Some(response) = message.protocol_message.as_option().and_then(|protocol| {
--                protocol
--                    .peer_data_operation_request_response_message
--                    .as_option()
--            })
--        {
--            for result in &response.peer_data_operation_result {
--                let Some(bytes) = result
--                    .placeholder_message_resend_response
--                    .as_option()
--                    .and_then(|resend| resend.web_message_info_bytes.as_deref())
--                else {
--                    continue;
--                };
--                let Ok(record) = wa::WebMessageInfo::decode_from_slice(bytes) else {
--                    continue;
--                };
--                let Some(id) = record.key.as_option().and_then(|key| key.id.clone()) else {
--                    continue;
--                };
--                if let Some(chat) = self.quote_recovery.waiting.remove(&id) {
--                    self.quote_recovery.held.remove(&id);
--                    self.quote_recovery.answered.insert(id.clone());
--                    self.file_quote_record(&chat, &id, record);
--                }
--            }
--        }
--        false
--    }
--
--    /// Files the phone's record of an original as history, at its own time.
--    fn file_quote_record(&mut self, chat: &str, id: &str, record: wa::WebMessageInfo) {
--        let at = record.message_timestamp.unwrap_or(0) as i64;
--        if record.message.is_unset() {
--            log::info!("the phone has no copy of a quoted message asked for");
--            return;
--        }
--        // One filed before the chat's history would hide the gap above it
--        // from the next request for older messages.
--        if !self.archive.holds_by(chat, at).unwrap_or(false) {
--            log::info!("a quoted message from the phone predates the archive; not filed");
--            return;
--        }
--        self.file_record(chat, record);
--        self.show_recovered(chat, id);
--        log::info!("filed a quoted message the phone sent again");
--    }
--
--    fn file_record(&mut self, chat: &str, record: wa::WebMessageInfo) {
--        let mut entry = wa::HistorySyncMsg::default();
--        entry.message = MessageField::some(record);
--        let mut conversation = wa::Conversation::default();
--        conversation.id = chat.to_owned();
--        conversation.messages = vec![entry];
--        self.apply_history(
--            ParsedHistory {
--                chats: vec![parse_conversation(conversation)],
--                push_names: Vec::new(),
--                lids: Vec::new(),
--                stickers: Vec::new(),
--            },
--            false,
--        );
--    }
--
--    fn show_recovered(&self, chat: &str, id: &str) {
--        if let Ok(Some(mut message)) = self.archive.message(chat, id) {
--            self.polish(&mut message);
--            self.emit(Event::Messages {
--                chat: chat.to_owned(),
--                messages: vec![message],
--                older: false,
--                complete: false,
--            });
--            self.emit_chat(chat);
--        }
--    }
--
--    /// Files held copies whose record did not come within `HOLD`, at the
--    /// time asked with; `all` files every one.
--    pub(super) fn file_held_quotes(&mut self, all: bool) {
--        let stale: Vec<String> = self
--            .quote_recovery
--            .held
--            .iter()
--            .filter(|(_, (held, _, _))| all || held.elapsed() >= HOLD)
--            .map(|(id, _)| id.clone())
--            .collect();
--        for id in stale {
--            let Some((_, message, info)) = self.quote_recovery.held.remove(&id) else {
--                continue;
--            };
--            self.quote_recovery.waiting.remove(&id);
--            self.quote_recovery.answered.insert(id);
--            self.in_one_commit(|worker| worker.ingest(&message, &info));
--            log::info!("filed a quoted message the phone sent again, at an estimated time");
--        }
--    }
--}
--
--#[cfg(test)]
--mod tests {
--    use super::super::receipt_tests::worker;
--    use super::*;
--    use crate::model::Content;
--    use whatsapp_rust::prelude::MessageBuilderExt;
--
--    const PEER: &str = "12025550111@s.whatsapp.net";
--
--    fn record(id: &str, at: u64, text: &str) -> wa::WebMessageInfo {
--        let mut record = wa::WebMessageInfo::default();
--        record.key = MessageField::some({
--            let mut key = wa::MessageKey::default();
--            key.remote_jid = Some(PEER.into());
--            key.from_me = Some(false);
--            key.id = Some(id.into());
--            key
--        });
--        record.message_timestamp = Some(at);
--        record.message = MessageField::some(wa::Message::text(text));
--        record
--    }
--
--    fn response(records: &[wa::WebMessageInfo]) -> Arc<wa::Message> {
--        let mut response = wa::message::PeerDataOperationRequestResponseMessage::default();
--        response.peer_data_operation_result = records
--            .iter()
--            .map(|record| {
--                let mut resend = wa::message::peer_data_operation_request_response_message::peer_data_operation_result::PlaceholderMessageResendResponse::default();
--                resend.web_message_info_bytes = Some(record.encode_to_vec());
--                let mut result = wa::message::peer_data_operation_request_response_message::PeerDataOperationResult::default();
--                result.placeholder_message_resend_response = MessageField::some(resend);
--                result
--            })
--            .collect();
--        let mut protocol = wa::message::ProtocolMessage::default();
--        protocol.peer_data_operation_request_response_message = MessageField::some(response);
--        let mut message = wa::Message::default();
--        message.protocol_message = MessageField::some(protocol);
--        Arc::new(message)
--    }
--
--    /// A test worker that knows its own number.
--    fn linked() -> Worker {
--        let (mut worker, _events, _inbox, _wa) = worker();
--        worker.me_pn = Some("15550000000@s.whatsapp.net".into());
--        worker.archive.ensure_chat(PEER, "Peer").unwrap();
--        worker
--    }
--
--    fn from_phone(worker: &Worker) -> MessageInfo {
--        MessageInfo {
--            id: "PDO-ANSWER".into(),
--            source: MessageSource {
--                chat: worker.me().parse().unwrap(),
--                sender: worker.me().parse().unwrap(),
--                is_from_me: true,
--                ..Default::default()
--            },
--            ..Default::default()
--        }
--    }
--
--    fn text(worker: &Worker, id: &str) -> Option<(String, i64)> {
--        worker
--            .archive
--            .message(PEER, id)
--            .unwrap()
--            .map(|message| match message.content {
--                Content::Text { text, .. } => (text, message.timestamp),
--                other => panic!("{other:?}"),
--            })
--    }
--
--    #[tokio::test]
--    async fn the_phones_record_files_the_original_at_its_own_time() {
--        let mut worker = linked();
--        let gap = MissingOriginal {
--            chat: PEER.into(),
--            id: "LOST".into(),
--            sender: PEER.into(),
--            replied_at: 5_000,
--        };
--        let request = worker.original_request(&gap).unwrap();
--        assert_eq!(request.timestamp.timestamp(), 4_999);
--        assert!(!request.source.is_from_me);
--        worker
--            .quote_recovery
--            .waiting
--            .insert("LOST".into(), PEER.into());
--        // An older message, so the original falls inside the chat's history.
--        worker.file_record(PEER, record("OLD", 1_000, "earlier"));
--        // The library's copy comes first and is held, not filed.
--        let mut copy = request.clone();
--        copy.unavailable_request_id = Some("request".into());
--        let message = Arc::new(wa::Message::text("lost words"));
--        assert!(worker.quote_answer(&message, &copy));
--        assert_eq!(text(&worker, "LOST"), None);
--        // The phone's record files it at its real time.
--        let info = from_phone(&worker);
--        assert!(!worker.quote_answer(&response(&[record("LOST", 4_000, "lost words")]), &info));
--        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_000)));
--        assert!(worker.quote_recovery.held.is_empty());
--        // A later copy of the same answer is not filed again.
--        assert!(worker.quote_answer(&message, &copy));
--        // Nothing left to file at an estimated time.
--        worker.file_held_quotes(true);
--        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_000)));
--    }
--
--    #[tokio::test]
--    async fn a_copy_whose_record_never_comes_is_filed_at_the_estimate() {
--        let mut worker = linked();
--        let gap = MissingOriginal {
--            chat: PEER.into(),
--            id: "LOST".into(),
--            sender: PEER.into(),
--            replied_at: 5_000,
--        };
--        let mut copy = worker.original_request(&gap).unwrap();
--        copy.unavailable_request_id = Some("request".into());
--        worker
--            .quote_recovery
--            .waiting
--            .insert("LOST".into(), PEER.into());
--        assert!(worker.quote_answer(&Arc::new(wa::Message::text("lost words")), &copy));
--        worker.file_held_quotes(false);
--        assert_eq!(text(&worker, "LOST"), None, "still waiting for the record");
--        worker.file_held_quotes(true);
--        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_999)));
--    }
--
--    #[tokio::test]
--    async fn an_original_older_than_the_archive_is_not_filed() {
--        let mut worker = linked();
--        worker.file_record(PEER, record("OLD", 1_000, "earlier"));
--        worker
--            .quote_recovery
--            .waiting
--            .insert("ANCIENT".into(), PEER.into());
--        let info = from_phone(&worker);
--        worker.quote_answer(&response(&[record("ANCIENT", 10, "old")]), &info);
--        assert_eq!(text(&worker, "ANCIENT"), None);
--    }
--
--    #[tokio::test]
--    async fn a_reply_queues_its_missing_original_once() {
--        let mut worker = linked();
--        worker.file_record(PEER, record("HELD", 1_000, "here"));
--        let reply = |quoted: &str| {
--            let mut message = worker.archive.message(PEER, "HELD").unwrap().unwrap();
--            message.id = format!("reply-{quoted}");
--            message.quoted = Some(crate::model::Quoted {
--                chat: None,
--                id: quoted.into(),
--                sender: PEER.into(),
--                sender_name: None,
--                summary: String::new(),
--                labelled: None,
--                mentions: Vec::new(),
--            });
--            message
--        };
--        let (held, lost) = (reply("HELD"), reply("LOST"));
--        worker.note_quoted_original(PEER, &held);
--        worker.note_quoted_original(PEER, &lost);
--        worker.note_quoted_original(PEER, &lost);
--        assert_eq!(worker.quote_recovery.queue.len(), 1);
--        assert_eq!(worker.quote_recovery.queue[0].1.id, "LOST");
--    }
--}
-+//! Patched build: asks the phone, by id, for a message a reply quotes but the
-+//! archive never filed.
-+//!
-+//! A message lost on its way to the archive (see `archive::arrivals`) is not
-+//! sent again by WhatsApp, and asking the phone for a chat's history brings
-+//! back nothing it already delivered here. A reply to such a message still
-+//! names it, though, and the phone gives a message back by id when asked as
-+//! WhatsApp asks for one this device could not open (a placeholder resend).
-+//! The phone answers twice: the library's copy, which carries the time we
-+//! gave the request, and the phone's own record with its real time. The
-+//! record is filed as history; the copy is held for a while and filed at the
-+//! estimated time only should the record never come.
-+//!
-+//! On the first connection after a start, replies from the last fortnight
-+//! are checked, and each new reply to a missing message is checked after a
-+//! short wait. Each message is asked for once (`ASKED`), a few at a time.
-+
-+use std::collections::{HashMap, HashSet, VecDeque};
-+use std::sync::Arc;
-+use std::time::{Duration, Instant};
-+
 +use whatsapp_rust::prelude::{Jid, MessageExt, MessageField, wa};
-+use whatsapp_rust::types::message::{MessageInfo, MessageSource};
-+use whatsapp_rust::wacore_binary::jid::JidExt;
-+use whatsapp_rust::waproto::buffa::Message as _;
-+
+ use whatsapp_rust::types::message::{MessageInfo, MessageSource};
+ use whatsapp_rust::wacore_binary::jid::JidExt;
+ use whatsapp_rust::waproto::protobuf::Message as _;
+ 
+-use super::{Event, LinkStatus, ParsedHistory, Worker, parse_conversation};
 +use super::{
 +    Event, LinkStatus, ParsedHistory, Worker, classify, message_target, parse_conversation,
 +};
-+use crate::archive::MissingOriginal;
-+use crate::model::Message;
-+
-+/// How far back replies are checked: the phone answers for two weeks.
-+const LOOK_BACK: i64 = 14 * 24 * 60 * 60;
-+/// The most replies one check finds.
-+const SWEEP_LIMIT: usize = 50;
-+/// Asks sent per five-second tick, and per run.
-+const ASKS_PER_TICK: usize = 2;
-+const ASKS_PER_RUN: usize = 100;
-+/// How long a new reply waits before its original is asked for: it may
-+/// still be on its way.
-+const ARRIVAL_GRACE: Duration = Duration::from_secs(30);
-+/// How long the library's copy waits for the phone's record.
-+const HOLD: Duration = Duration::from_secs(20);
-+/// `meta` key: every message asked for, with when, as JSON.
-+const ASKED: &str = "quote_recovery_asked_v1";
-+
-+#[derive(Default)]
-+pub(super) struct State {
-+    /// Asked for in this run or an earlier one, by `chat id`, with when.
-+    asked: Option<HashMap<String, i64>>,
-+    queue: VecDeque<(Instant, MissingOriginal)>,
-+    queued: HashSet<String>,
-+    /// Asked in this run and not answered, by message id: its chat.
-+    waiting: HashMap<String, String>,
-+    /// The library's copies of answers, held for the phone's record.
-+    held: HashMap<String, (Instant, Arc<wa::Message>, MessageInfo)>,
-+    /// Filed from the phone's record in this run.
-+    answered: HashSet<String>,
+ use crate::archive::MissingOriginal;
+ use crate::model::Message;
+ 
+@@ -55,6 +57,10 @@ pub(super) struct State {
+     held: HashMap<String, (Instant, Arc<wa::Message>, MessageInfo)>,
+     /// Filed from the phone's record in this run.
+     answered: HashSet<String>,
 +    /// Patched build: held copies their sender sent again (see `resends`),
 +    /// by id. Unlike a quoted original, one is never dropped: it is filed as
 +    /// it came when the phone's record cannot be.
 +    resent: HashSet<String>,
-+    swept: bool,
-+    sent: usize,
-+}
-+
-+fn key(chat: &str, id: &str) -> String {
-+    format!("{chat} {id}")
-+}
-+
-+impl Worker {
-+    /// Checks a newly filed reply: its original asked for after a while if
-+    /// it is not filed by then.
-+    pub(super) fn note_quoted_original(&mut self, chat: &str, message: &Message) {
-+        let Some(quoted) = &message.quoted else {
-+            return;
-+        };
-+        if quoted.id.is_empty()
-+            || quoted.chat.as_deref().is_some_and(|other| other != chat)
-+            || chat.ends_with("@broadcast")
-+            || chat.ends_with("@newsletter")
-+            || matches!(self.archive.message(chat, &quoted.id), Ok(Some(_)) | Err(_))
-+        {
-+            return;
-+        }
-+        self.queue_original(
-+            Instant::now() + ARRIVAL_GRACE,
-+            MissingOriginal {
-+                chat: chat.to_owned(),
-+                id: quoted.id.clone(),
-+                sender: quoted.sender.clone(),
-+                replied_at: message.timestamp,
-+            },
-+        );
-+    }
-+
-+    fn queue_original(&mut self, due: Instant, gap: MissingOriginal) {
-+        if self.quote_recovery.queued.insert(key(&gap.chat, &gap.id)) {
-+            self.quote_recovery.queue.push_back((due, gap));
-+        }
-+    }
-+
-+    /// Runs on the five-second tick: checks the replies once per run, files
-+    /// held copies whose record never came, and asks for a few originals.
-+    pub(super) fn pump_quote_recovery(&mut self) {
-+        self.file_held_quotes(false);
-+        if !matches!(self.status, LinkStatus::Connected) || self.syncing {
-+            return;
-+        }
-+        if !self.quote_recovery.swept {
-+            self.quote_recovery.swept = true;
-+            match self
-+                .archive
-+                .missing_originals(crate::util::now() - LOOK_BACK, SWEEP_LIMIT)
-+            {
-+                Ok(missing) => {
-+                    let now = Instant::now();
-+                    for gap in missing {
-+                        self.queue_original(now, gap);
-+                    }
-+                }
-+                Err(error) => log::warn!("could not look for missing quoted messages: {error}"),
-+            }
-+        }
-+        let mut asked = 0;
-+        while asked < ASKS_PER_TICK
-+            && self.quote_recovery.sent < ASKS_PER_RUN
-+            && self
-+                .quote_recovery
-+                .queue
-+                .front()
-+                .is_some_and(|(due, _)| *due <= Instant::now())
-+        {
-+            let Some((_, gap)) = self.quote_recovery.queue.pop_front() else {
-+                break;
-+            };
-+            self.quote_recovery.queued.remove(&key(&gap.chat, &gap.id));
-+            if self.ask_for_original(gap) {
-+                asked += 1;
-+            }
-+        }
-+    }
-+
-+    /// Asks the phone for one original unless it is filed, deleted here, or
-+    /// was asked for before. Returns whether it asked.
-+    fn ask_for_original(&mut self, gap: MissingOriginal) -> bool {
-+        let Some(client) = self.client.clone() else {
-+            return false;
-+        };
-+        if !matches!(self.archive.message(&gap.chat, &gap.id), Ok(None))
-+            || self
-+                .archive
-+                .message_removed(&gap.chat, &gap.id)
-+                .unwrap_or(true)
-+        {
-+            return false;
-+        }
-+        let Some(info) = self.original_request(&gap) else {
-+            return false;
-+        };
-+        let archive = &self.archive;
-+        let asked = self.quote_recovery.asked.get_or_insert_with(|| {
-+            archive
-+                .meta(ASKED)
-+                .ok()
-+                .flatten()
-+                .and_then(|json| serde_json::from_str(&json).ok())
-+                .unwrap_or_default()
-+        });
-+        let now = crate::util::now();
-+        // Forgotten after the phone stops answering for them.
-+        asked.retain(|_, at| now - *at < LOOK_BACK + 24 * 60 * 60);
-+        if asked.contains_key(&key(&gap.chat, &gap.id)) {
-+            return false;
-+        }
-+        asked.insert(key(&gap.chat, &gap.id), now);
-+        if let Ok(json) = serde_json::to_string(&*asked)
-+            && let Err(error) = self.archive.set_meta(ASKED, &json)
-+        {
-+            log::warn!("could not note a quoted message asked for: {error}");
-+        }
-+        self.quote_recovery
-+            .waiting
-+            .insert(gap.id.clone(), gap.chat.clone());
-+        self.quote_recovery.sent += 1;
-+        log::info!("asking the phone for a quoted message the archive lacks");
-+        let info = Arc::new(info);
-+        tokio::spawn(async move {
-+            if client
-+                .send_pdo_placeholder_resend_request(&info)
-+                .await
-+                .is_err()
-+            {
-+                log::info!("could not ask the phone for a quoted message");
-+            }
-+        });
-+        true
-+    }
-+
-+    /// The request for `gap`, under the time just before its reply: the
-+    /// library's copy of the answer carries it.
-+    fn original_request(&self, gap: &MissingOriginal) -> Option<MessageInfo> {
-+        let chat: Jid = gap.chat.parse().ok()?;
-+        let from_me = self.is_me(&gap.sender);
-+        let sender: Jid = if from_me {
-+            self.me().parse().ok()?
-+        } else if chat.is_group() {
-+            gap.sender.parse().ok()?
-+        } else {
-+            chat.clone()
-+        };
-+        Some(MessageInfo {
-+            id: gap.id.as_str().into(),
-+            source: MessageSource {
-+                is_group: chat.is_group(),
-+                chat,
-+                sender,
-+                is_from_me: from_me,
-+                ..Default::default()
-+            },
-+            timestamp: whatsapp_rust::wacore::time::from_secs(gap.replied_at - 1)?,
-+            ..Default::default()
-+        })
-+    }
-+
-+    /// Takes the answers to what was asked for out of a batch of messages.
-+    /// Returns whether `message` is the library's copy of one, which the
-+    /// caller then does not file.
-+    pub(super) fn quote_answer(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) -> bool {
-+        let id = info.id.as_str();
-+        if self.quote_recovery.waiting.contains_key(id) {
-+            self.quote_recovery.held.insert(
-+                id.to_owned(),
-+                (Instant::now(), message.clone(), info.clone()),
-+            );
-+            return true;
-+        }
-+        if info.unavailable_request_id.is_some() && self.quote_recovery.answered.contains(id) {
-+            return true;
-+        }
-+        if info.source.is_from_me
-+            && info.source.sender.device == 0
-+            && let Some(response) = message.protocol_message.as_option().and_then(|protocol| {
-+                protocol
-+                    .peer_data_operation_request_response_message
-+                    .as_option()
-+            })
-+        {
-+            for result in &response.peer_data_operation_result {
-+                let Some(bytes) = result
-+                    .placeholder_message_resend_response
-+                    .as_option()
-+                    .and_then(|resend| resend.web_message_info_bytes.as_deref())
-+                else {
-+                    continue;
-+                };
-+                let Ok(record) = wa::WebMessageInfo::decode_from_slice(bytes) else {
-+                    continue;
-+                };
-+                let Some(id) = record.key.as_option().and_then(|key| key.id.clone()) else {
-+                    continue;
-+                };
-+                if let Some(chat) = self.quote_recovery.waiting.remove(&id) {
+     swept: bool,
+     sent: usize,
+ }
+@@ -256,9 +262,18 @@ impl Worker {
+                     continue;
+                 };
+                 if let Some(chat) = self.quote_recovery.waiting.remove(&id) {
+-                    self.quote_recovery.held.remove(&id);
 +                    let held = self.quote_recovery.held.remove(&id);
-+                    self.quote_recovery.answered.insert(id.clone());
+                     self.quote_recovery.answered.insert(id.clone());
+-                    self.file_quote_record(&chat, &id, record);
 +                    let resent = self.quote_recovery.resent.remove(&id);
 +                    if self.file_quote_record(&chat, &id, record, resent) {
 +                        continue;
@@ -917,13 +178,14 @@ index 455bbd4..bde9544 100644
 +                        self.in_one_commit(|worker| worker.ingest(&message, &info));
 +                        log::info!("filed a message sent again as it came");
 +                    }
-+                }
-+            }
-+        }
-+        false
-+    }
-+
-+    /// Files the phone's record of an original as history, at its own time.
+                 }
+             }
+         }
+@@ -266,21 +281,39 @@ impl Worker {
+     }
+ 
+     /// Files the phone's record of an original as history, at its own time.
+-    fn file_quote_record(&mut self, chat: &str, id: &str, record: wa::WebMessageInfo) {
 +    /// `resent` when it answers for a message its sender sent again. Returns
 +    /// whether it was filed.
 +    fn file_quote_record(
@@ -938,82 +200,48 @@ index 455bbd4..bde9544 100644
 +        } else {
 +            "a quoted message"
 +        };
-+        let at = record.message_timestamp.unwrap_or(0) as i64;
-+        if record.message.is_unset() {
+         let at = record.message_timestamp.unwrap_or(0) as i64;
+         if record.message.is_unset() {
+-            log::info!("the phone has no copy of a quoted message asked for");
+-            return;
 +            log::info!("the phone has no copy of {what} asked for");
 +            return false;
-+        }
-+        // One filed before the chat's history would hide the gap above it
-+        // from the next request for older messages.
-+        if !self.archive.holds_by(chat, at).unwrap_or(false) {
+         }
+         // One filed before the chat's history would hide the gap above it
+         // from the next request for older messages.
+         if !self.archive.holds_by(chat, at).unwrap_or(false) {
+-            log::info!("a quoted message from the phone predates the archive; not filed");
+-            return;
 +            log::info!("{what} from the phone predates the archive; not filed from it");
 +            return false;
-+        }
-+        self.file_record(chat, record);
-+        self.show_recovered(chat, id);
+         }
+         self.file_record(chat, record);
+         self.show_recovered(chat, id);
+-        log::info!("filed a quoted message the phone sent again");
 +        if resent {
 +            log::info!("filed a message sent again at the time it was first sent");
 +        } else {
 +            log::info!("filed a quoted message the phone sent again");
 +        }
 +        true
-+    }
-+
-+    fn file_record(&mut self, chat: &str, record: wa::WebMessageInfo) {
-+        let mut entry = wa::HistorySyncMsg::default();
-+        entry.message = MessageField::some(record);
-+        let mut conversation = wa::Conversation::default();
-+        conversation.id = chat.to_owned();
-+        conversation.messages = vec![entry];
-+        self.apply_history(
-+            ParsedHistory {
-+                chats: vec![parse_conversation(conversation)],
-+                push_names: Vec::new(),
-+                lids: Vec::new(),
-+                stickers: Vec::new(),
-+            },
-+            false,
-+        );
-+    }
-+
-+    fn show_recovered(&self, chat: &str, id: &str) {
-+        if let Ok(Some(mut message)) = self.archive.message(chat, id) {
-+            self.polish(&mut message);
-+            self.emit(Event::Messages {
-+                chat: chat.to_owned(),
-+                messages: vec![message],
-+                older: false,
-+                complete: false,
-+            });
-+            self.emit_chat(chat);
-+        }
-+    }
-+
-+    /// Files held copies whose record did not come within `HOLD`, at the
-+    /// time asked with; `all` files every one.
-+    pub(super) fn file_held_quotes(&mut self, all: bool) {
-+        let stale: Vec<String> = self
-+            .quote_recovery
-+            .held
-+            .iter()
-+            .filter(|(_, (held, _, _))| all || held.elapsed() >= HOLD)
-+            .map(|(id, _)| id.clone())
-+            .collect();
-+        for id in stale {
-+            let Some((_, message, info)) = self.quote_recovery.held.remove(&id) else {
-+                continue;
-+            };
-+            self.quote_recovery.waiting.remove(&id);
+     }
+ 
+     fn file_record(&mut self, chat: &str, record: wa::WebMessageInfo) {
+@@ -328,11 +361,73 @@ impl Worker {
+                 continue;
+             };
+             self.quote_recovery.waiting.remove(&id);
 +            let resent = self.quote_recovery.resent.remove(&id);
-+            self.quote_recovery.answered.insert(id);
-+            self.in_one_commit(|worker| worker.ingest(&message, &info));
+             self.quote_recovery.answered.insert(id);
+             self.in_one_commit(|worker| worker.ingest(&message, &info));
+-            log::info!("filed a quoted message the phone sent again, at an estimated time");
 +            if resent {
 +                log::info!("the phone did not answer for a message sent again; filed as it came");
 +            } else {
 +                log::info!("filed a quoted message the phone sent again, at an estimated time");
 +            }
-+        }
-+    }
+         }
+     }
 +
 +    /// Patched build: holds a copy its sender sent again (see `resends`)
 +    /// whose original was never filed here, and asks the phone for its
@@ -1071,178 +299,13 @@ index 455bbd4..bde9544 100644
 +            .insert(id.clone(), (Instant::now(), message.clone(), info.clone()));
 +        self.quote_recovery.resent.insert(id);
 +    }
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::super::receipt_tests::worker;
-+    use super::*;
-+    use crate::model::Content;
-+    use whatsapp_rust::prelude::MessageBuilderExt;
-+
-+    const PEER: &str = "12025550111@s.whatsapp.net";
-+
-+    fn record(id: &str, at: u64, text: &str) -> wa::WebMessageInfo {
-+        let mut record = wa::WebMessageInfo::default();
-+        record.key = MessageField::some({
-+            let mut key = wa::MessageKey::default();
-+            key.remote_jid = Some(PEER.into());
-+            key.from_me = Some(false);
-+            key.id = Some(id.into());
-+            key
-+        });
-+        record.message_timestamp = Some(at);
-+        record.message = MessageField::some(wa::Message::text(text));
-+        record
-+    }
-+
-+    fn response(records: &[wa::WebMessageInfo]) -> Arc<wa::Message> {
-+        let mut response = wa::message::PeerDataOperationRequestResponseMessage::default();
-+        response.peer_data_operation_result = records
-+            .iter()
-+            .map(|record| {
-+                let mut resend = wa::message::peer_data_operation_request_response_message::peer_data_operation_result::PlaceholderMessageResendResponse::default();
-+                resend.web_message_info_bytes = Some(record.encode_to_vec());
-+                let mut result = wa::message::peer_data_operation_request_response_message::PeerDataOperationResult::default();
-+                result.placeholder_message_resend_response = MessageField::some(resend);
-+                result
-+            })
-+            .collect();
-+        let mut protocol = wa::message::ProtocolMessage::default();
-+        protocol.peer_data_operation_request_response_message = MessageField::some(response);
-+        let mut message = wa::Message::default();
-+        message.protocol_message = MessageField::some(protocol);
-+        Arc::new(message)
-+    }
-+
-+    /// A test worker that knows its own number.
-+    fn linked() -> Worker {
-+        let (mut worker, _events, _inbox, _wa) = worker();
-+        worker.me_pn = Some("15550000000@s.whatsapp.net".into());
-+        worker.archive.ensure_chat(PEER, "Peer").unwrap();
-+        worker
-+    }
-+
-+    fn from_phone(worker: &Worker) -> MessageInfo {
-+        MessageInfo {
-+            id: "PDO-ANSWER".into(),
-+            source: MessageSource {
-+                chat: worker.me().parse().unwrap(),
-+                sender: worker.me().parse().unwrap(),
-+                is_from_me: true,
-+                ..Default::default()
-+            },
-+            ..Default::default()
-+        }
-+    }
-+
-+    fn text(worker: &Worker, id: &str) -> Option<(String, i64)> {
-+        worker
-+            .archive
-+            .message(PEER, id)
-+            .unwrap()
-+            .map(|message| match message.content {
-+                Content::Text { text, .. } => (text, message.timestamp),
-+                other => panic!("{other:?}"),
-+            })
-+    }
-+
-+    #[tokio::test]
-+    async fn the_phones_record_files_the_original_at_its_own_time() {
-+        let mut worker = linked();
-+        let gap = MissingOriginal {
-+            chat: PEER.into(),
-+            id: "LOST".into(),
-+            sender: PEER.into(),
-+            replied_at: 5_000,
-+        };
-+        let request = worker.original_request(&gap).unwrap();
-+        assert_eq!(request.timestamp.timestamp(), 4_999);
-+        assert!(!request.source.is_from_me);
-+        worker
-+            .quote_recovery
-+            .waiting
-+            .insert("LOST".into(), PEER.into());
-+        // An older message, so the original falls inside the chat's history.
-+        worker.file_record(PEER, record("OLD", 1_000, "earlier"));
-+        // The library's copy comes first and is held, not filed.
-+        let mut copy = request.clone();
-+        copy.unavailable_request_id = Some("request".into());
-+        let message = Arc::new(wa::Message::text("lost words"));
-+        assert!(worker.quote_answer(&message, &copy));
-+        assert_eq!(text(&worker, "LOST"), None);
-+        // The phone's record files it at its real time.
-+        let info = from_phone(&worker);
-+        assert!(!worker.quote_answer(&response(&[record("LOST", 4_000, "lost words")]), &info));
-+        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_000)));
-+        assert!(worker.quote_recovery.held.is_empty());
-+        // A later copy of the same answer is not filed again.
-+        assert!(worker.quote_answer(&message, &copy));
-+        // Nothing left to file at an estimated time.
-+        worker.file_held_quotes(true);
-+        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_000)));
-+    }
-+
-+    #[tokio::test]
-+    async fn a_copy_whose_record_never_comes_is_filed_at_the_estimate() {
-+        let mut worker = linked();
-+        let gap = MissingOriginal {
-+            chat: PEER.into(),
-+            id: "LOST".into(),
-+            sender: PEER.into(),
-+            replied_at: 5_000,
-+        };
-+        let mut copy = worker.original_request(&gap).unwrap();
-+        copy.unavailable_request_id = Some("request".into());
-+        worker
-+            .quote_recovery
-+            .waiting
-+            .insert("LOST".into(), PEER.into());
-+        assert!(worker.quote_answer(&Arc::new(wa::Message::text("lost words")), &copy));
-+        worker.file_held_quotes(false);
-+        assert_eq!(text(&worker, "LOST"), None, "still waiting for the record");
-+        worker.file_held_quotes(true);
-+        assert_eq!(text(&worker, "LOST"), Some(("lost words".into(), 4_999)));
-+    }
-+
-+    #[tokio::test]
-+    async fn an_original_older_than_the_archive_is_not_filed() {
-+        let mut worker = linked();
-+        worker.file_record(PEER, record("OLD", 1_000, "earlier"));
-+        worker
-+            .quote_recovery
-+            .waiting
-+            .insert("ANCIENT".into(), PEER.into());
-+        let info = from_phone(&worker);
-+        worker.quote_answer(&response(&[record("ANCIENT", 10, "old")]), &info);
-+        assert_eq!(text(&worker, "ANCIENT"), None);
-+    }
-+
-+    #[tokio::test]
-+    async fn a_reply_queues_its_missing_original_once() {
-+        let mut worker = linked();
-+        worker.file_record(PEER, record("HELD", 1_000, "here"));
-+        let reply = |quoted: &str| {
-+            let mut message = worker.archive.message(PEER, "HELD").unwrap().unwrap();
-+            message.id = format!("reply-{quoted}");
-+            message.quoted = Some(crate::model::Quoted {
-+                chat: None,
-+                id: quoted.into(),
-+                sender: PEER.into(),
-+                sender_name: None,
-+                summary: String::new(),
-+                labelled: None,
-+                mentions: Vec::new(),
-+            });
-+            message
-+        };
-+        let (held, lost) = (reply("HELD"), reply("LOST"));
-+        worker.note_quoted_original(PEER, &held);
-+        worker.note_quoted_original(PEER, &lost);
-+        worker.note_quoted_original(PEER, &lost);
-+        assert_eq!(worker.quote_recovery.queue.len(), 1);
-+        assert_eq!(worker.quote_recovery.queue[0].1.id, "LOST");
-+    }
+ }
+ 
+ #[cfg(test)]
+@@ -505,4 +600,91 @@ mod tests {
+         assert_eq!(worker.quote_recovery.queue.len(), 1);
+         assert_eq!(worker.quote_recovery.queue[0].1.id, "LOST");
+     }
 +
 +    /// A copy of `id` its sender sent again, stamped `at`.
 +    fn copy_sent_again(id: &str, at: i64) -> MessageInfo {
@@ -1330,7 +393,7 @@ index 455bbd4..bde9544 100644
 +        let chat = worker.archive.chat(PEER).unwrap().unwrap();
 +        assert!(chat.last_activity < 9_000, "{}", chat.last_activity);
 +    }
-+}
+ }
 diff --git a/src/backend/worker/resends.rs b/src/backend/worker/resends.rs
 new file mode 100644
 index 0000000..d313ffe
