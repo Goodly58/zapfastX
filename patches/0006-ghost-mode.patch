@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 695f0d6..7b26faa 100644
+index 048888a..59a7a84 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -10376,8 +10376,11 @@ impl App {
+@@ -11601,8 +11601,11 @@ impl App {
      /// Tells the backend whether the person is looking at the app, so the
      /// phone keeps its notifications while they are not.
      fn report_presence(&mut self) {
@@ -17,10 +17,10 @@ index 695f0d6..7b26faa 100644
          for (index, account) in self.accounts.iter_mut().enumerate() {
              let online = looking && index == active;
 diff --git a/src/settings.rs b/src/settings.rs
-index 2bcbb12..2399077 100644
+index e95e185..a23e543 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -599,6 +599,8 @@ pub struct Settings {
+@@ -612,6 +612,8 @@ pub struct Settings {
      pub window_maximized: bool,
      /// Local screen privacy. Off by default.
      pub screen_privacy: ScreenPrivacy,
@@ -29,7 +29,7 @@ index 2bcbb12..2399077 100644
  }
  
  impl Default for Settings {
-@@ -657,6 +659,7 @@ impl Default for Settings {
+@@ -670,6 +672,7 @@ impl Default for Settings {
              window_y: None,
              window_maximized: false,
              screen_privacy: ScreenPrivacy::default(),
@@ -38,10 +38,10 @@ index 2bcbb12..2399077 100644
      }
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index aacdeb9..724f28b 100644
+index 55173f3..e5292fe 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -588,6 +588,12 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -624,6 +624,12 @@ fn sections(app: &App) -> Vec<Section> {
          "",
          |settings| &mut settings.send_typing,
      );

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 076139b..d0cf9bd 100644
+index 59a7a84..a135de7 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -5826,6 +5826,10 @@
+@@ -6580,6 +6580,10 @@ impl App {
                  self.locale,
                  "Not sent: view-once mode is available for one photo at a time.",
              ),
@@ -13,7 +13,7 @@ index 076139b..d0cf9bd 100644
          };
          self.toast_error(message.into_owned());
      }
-@@ -6732,6 +6736,63 @@
+@@ -7510,6 +7514,63 @@ impl App {
          self.follow_outgoing();
      }
  
@@ -78,10 +78,10 @@ index 076139b..d0cf9bd 100644
      pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
          self.composer_mentions.clone()
 diff --git a/src/backend.rs b/src/backend.rs
-index 4640424..e7432d2 100644
+index 1c5328d..c52bea9 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -225,6 +225,17 @@
+@@ -229,6 +229,17 @@ pub enum Command {
      FetchLinkPreview {
          url: String,
      },
@@ -99,7 +99,7 @@ index 4640424..e7432d2 100644
      SendLocation {
          chat: ChatId,
          latitude: f64,
-@@ -1754,6 +1765,8 @@
+@@ -1900,6 +1911,8 @@ pub enum Refusal {
      QuoteUnavailable,
      /// View-once sends must be one photo, not a document or batch.
      UnsupportedViewOnce,
@@ -109,17 +109,18 @@ index 4640424..e7432d2 100644
  
  /// The content of a refused send.
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 5f4e3a6..a581c81 100644
+index ee1a47c..ea23c74 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1119,5 +1119,6 @@
+@@ -1432,6 +1432,7 @@ pub async fn run(
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
 +    crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
      worker.backfill();
-     worker.backfill_lottie_stickers();
-@@ -1223,6 +1224,12 @@
+     worker.backfill_wrapped_stickers();
+     worker.backfill_extended_polls();
+@@ -1536,6 +1537,12 @@ pub async fn run(
              }
              _ = tick.tick() => {
                  worker.watch_link();
@@ -132,7 +133,7 @@ index 5f4e3a6..a581c81 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -4879,6 +4886,8 @@
+@@ -5488,6 +5495,8 @@ impl Worker {
          }
          let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
          let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
@@ -140,8 +141,8 @@ index 5f4e3a6..a581c81 100644
 +        crate::scheduled::forget(&self.dirs.id, &self.dirs.state);
          self.emit(Event::Chats(Vec::new()));
          self.emit_labels();
-         self.emit(Event::Drafts(Vec::new()));
-@@ -7536,6 +7545,15 @@
+         self.emit_communities();
+@@ -8244,6 +8253,15 @@ impl Worker {
                  preview,
              } => self.send_text(chat, text, quoting, mentions, preview),
              Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
@@ -157,7 +158,7 @@ index 5f4e3a6..a581c81 100644
              Command::SendLocation {
                  chat,
                  latitude,
-@@ -11756,6 +11774,195 @@
+@@ -12964,6 +12982,195 @@ impl Worker {
          (self.send_turns.insert(chat.clone(), next), turn)
      }
  
@@ -357,7 +358,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 index 8a8ff7c..101614c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -52,6 +52,7 @@
+@@ -52,6 +52,7 @@ pub mod privacy;
  pub mod proxy;
  pub mod qr;
  pub mod safety;
@@ -367,7 +368,7 @@ index 8a8ff7c..101614c 100644
  pub mod sticker_meta;
 diff --git a/src/scheduled.rs b/src/scheduled.rs
 new file mode 100644
-index 0000000..14daccb
+index 0000000..9dcab3d
 --- /dev/null
 +++ b/src/scheduled.rs
 @@ -0,0 +1,869 @@
@@ -1241,10 +1242,10 @@ index 0000000..14daccb
 +    }
 +}
 diff --git a/src/ui/attachment_preview.rs b/src/ui/attachment_preview.rs
-index 18c20e0..1ebc94d 100644
+index 376017c..13d6100 100644
 --- a/src/ui/attachment_preview.rs
 +++ b/src/ui/attachment_preview.rs
-@@ -161,7 +161,7 @@
+@@ -161,7 +161,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                              });
                      },
                  );
@@ -1253,9 +1254,9 @@ index 18c20e0..1ebc94d 100644
                      ui,
                      Icon::Send,
                      44.0,
-@@ -170,8 +170,21 @@
+@@ -170,8 +170,21 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                      palette.on_accent,
-                     "Send",
+                     crate::i18n::gettext(app.locale, "Send").as_ref(),
                  )
 -                .tab_stop(Stop::Send)
 -                .clicked();
@@ -1278,10 +1279,10 @@ index 18c20e0..1ebc94d 100644
          });
      if let Some(index) = remove {
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 48c0e0f..62295c8 100644
+index c06653c..87f80dc 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1663,6 +1663,7 @@
+@@ -1688,6 +1688,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
              {
                  unsent_voice_strip(app, ui, samples);
              }
@@ -1289,17 +1290,23 @@ index 48c0e0f..62295c8 100644
              if app.editing.is_some() {
                  edit_strip(app, ui);
              } else if let Some(reply_id) = app.reply_to.clone() {
-@@ -2157,12 +2158,22 @@
+@@ -2242,7 +2243,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                      } else {
                          Icon::Send
                      };
--                    if theme::circle_button(ui, icon_kind, button_width, fill, hover, icon, "Send")
+-                    if theme::circle_button(
++                    let send = theme::circle_button(
+                         ui,
+                         icon_kind,
+                         button_width,
+@@ -2251,11 +2252,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+                         icon,
+                         crate::i18n::gettext(app.locale, "Send").as_ref(),
+                     )
 -                        .tab_stop(Stop::Send)
 -                        .clicked()
 -                    {
-+                    let send =
-+                        theme::circle_button(ui, icon_kind, button_width, fill, hover, icon, "Send")
-+                            .tab_stop(Stop::Send);
++                    .tab_stop(Stop::Send);
 +                    if send.clicked() {
                          send_click = true;
                      }
@@ -1316,7 +1323,7 @@ index 48c0e0f..62295c8 100644
                  });
                  }
              },
-@@ -2540,6 +2551,129 @@
+@@ -2643,6 +2653,129 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
      }
  }
  
@@ -1368,7 +1375,7 @@ index 48c0e0f..62295c8 100644
 +
 +/// Patched build: a Send-later menu opened anew starts on today.
 +pub(super) fn reset_schedule_day(ctx: &egui::Context) {
-+    ctx.data_mut(|data| data.remove::<i64>(egui::Id::new("schedule-day")));
++    ctx.data_mut(|data| data.remove::<i64>(egui::Id::unique("schedule-day")));
 +}
 +
 +/// Patched build: the Send button's right-click menu, which sends the
@@ -1383,10 +1390,10 @@ index 48c0e0f..62295c8 100644
 +            chosen = Some(at);
 +        }
 +    }
-+    let id = egui::Id::new("schedule-at");
++    let id = egui::Id::unique("schedule-at");
 +    let mut custom = ui.data(|data| data.get_temp::<String>(id)).unwrap_or_default();
 +    // The day the typed time is on, from today up to six days ahead.
-+    let day_id = egui::Id::new("schedule-day");
++    let day_id = egui::Id::unique("schedule-day");
 +    let mut day = ui.data(|data| data.get_temp::<i64>(day_id)).unwrap_or(0);
 +    ui.horizontal(|ui| {
 +        if ui

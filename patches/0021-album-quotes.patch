@@ -1,9 +1,9 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index 6a21bb5..556a895 100644
+index aa58158..b6b5030 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
-@@ -11,6 +11,7 @@ use crate::model::{
-     Chat, ChatKind, Contact, Content, Delivery, GroupSettings, LastMessage, MediaItem, Message,
+@@ -12,6 +12,7 @@ use crate::model::{
+     Message, StatusUpdate,
  };
  
 +mod album_quotes;
@@ -195,10 +195,10 @@ index 0000000..9b47ccf
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 07b486d..d854d12 100644
+index 5e6e7a1..d28594b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -10542,6 +10542,10 @@ impl Worker {
+@@ -11692,6 +11692,10 @@ impl Worker {
      fn polish(&self, message: &mut Message) {
          self.polish_poll(message);
          if let Some(quoted) = message.quoted.as_mut() {

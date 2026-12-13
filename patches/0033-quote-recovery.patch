@@ -1,8 +1,8 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index aa223daa..f723d27a 100644
+index 313c7c0..6bae2c0 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
-@@ -29,6 +29,9 @@
+@@ -30,6 +30,9 @@ pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
  mod pins;
  pub use pins::{Pinned, Pinner};
  mod polls;
@@ -14,7 +14,7 @@ index aa223daa..f723d27a 100644
  #[cfg(test)]
 diff --git a/src/archive/quote_gaps.rs b/src/archive/quote_gaps.rs
 new file mode 100644
-index 00000000..93f8f3a1
+index 0000000..93f8f3a
 --- /dev/null
 +++ b/src/archive/quote_gaps.rs
 @@ -0,0 +1,142 @@
@@ -161,18 +161,18 @@ index 00000000..93f8f3a1
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 132b5668..83b6e528 100644
+index 8140e3c..a248083 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -64,6 +64,7 @@
+@@ -67,6 +67,7 @@ mod new_group;
  mod poll_history;
  mod polls;
  mod prefetch;
 +mod quote_recovery;
  mod star_recovery;
+ mod statuses;
  mod sticker_pace;
- mod stickers;
-@@ -1129,6 +1130,7 @@
+@@ -1458,6 +1459,7 @@ pub async fn run(
          link_watch: Default::default(),
          heartbeat,
          arrivals: Default::default(),
@@ -180,7 +180,7 @@ index 132b5668..83b6e528 100644
          forward_queue: None,
      };
      worker.load_state();
-@@ -1282,6 +1284,8 @@
+@@ -1611,6 +1613,8 @@ pub async fn run(
                  worker.pump_prefetch();
                  // Patched build: what an earlier run left unfiled.
                  worker.file_leftover_arrivals();
@@ -189,7 +189,7 @@ index 132b5668..83b6e528 100644
                  worker.expire_timer_acks();
                  worker.prune_waiting_receipts();
                  worker.reconcile_call().await;
-@@ -1638,6 +1642,8 @@
+@@ -1995,6 +1999,8 @@ struct Worker {
      link_watch: link_watch::LinkWatch,
      /// Patched build: incoming messages kept until filed.
      arrivals: arrivals::State,
@@ -198,7 +198,10 @@ index 132b5668..83b6e528 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -4445,3 +4451,7 @@
+@@ -5095,6 +5101,10 @@ impl Worker {
+             E::Messages(batch) => {
+                 for inbound in batch.messages.iter() {
+                     self.resolve_lid_chat(&inbound.info.source.chat).await;
 +                    // Patched build: see `quote_recovery`.
 +                    if self.quote_answer(&inbound.message, &inbound.info) {
 +                        continue;
@@ -206,7 +209,7 @@ index 132b5668..83b6e528 100644
                      self.ingest(&inbound.message, &inbound.info);
                  }
              }
-@@ -6279,6 +6289,10 @@
+@@ -6961,6 +6971,10 @@ impl Worker {
          if poll_baseline && let Err(error) = self.archive.mark_poll_history(&chat, &message.id) {
              log::warn!("could not store a live poll baseline: {error}");
          }
@@ -217,7 +220,7 @@ index 132b5668..83b6e528 100644
          // History is filed elsewhere, so this is a live message, ours or
          // theirs. A duplicate delivery or one older than the archiving does
          // not bring the chat back.
-@@ -21134,6 +21148,7 @@
+@@ -23409,6 +23423,7 @@ mod receipt_tests {
              link_watch: Default::default(),
              heartbeat: Default::default(),
              arrivals: Default::default(),
@@ -227,7 +230,7 @@ index 132b5668..83b6e528 100644
          worker.archive.set_meta("me_pn", ME).unwrap();
 diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
 new file mode 100644
-index 00000000..455bbd48
+index 0000000..b96593c
 --- /dev/null
 +++ b/src/backend/worker/quote_recovery.rs
 @@ -0,0 +1,508 @@
@@ -255,7 +258,7 @@ index 00000000..455bbd48
 +use whatsapp_rust::prelude::{Jid, MessageField, wa};
 +use whatsapp_rust::types::message::{MessageInfo, MessageSource};
 +use whatsapp_rust::wacore_binary::jid::JidExt;
-+use whatsapp_rust::waproto::buffa::Message as _;
++use whatsapp_rust::waproto::protobuf::Message as _;
 +
 +use super::{Event, LinkStatus, ParsedHistory, Worker, parse_conversation};
 +use crate::archive::MissingOriginal;
@@ -652,7 +655,7 @@ index 00000000..455bbd48
 +            replied_at: 5_000,
 +        };
 +        let request = worker.original_request(&gap).unwrap();
-+        assert_eq!(request.timestamp.timestamp(), 4_999);
++        assert_eq!(request.timestamp.as_secs(), 4_999);
 +        assert!(!request.source.is_from_me);
 +        worker
 +            .quote_recovery

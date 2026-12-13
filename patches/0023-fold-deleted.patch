@@ -120,10 +120,10 @@ index 8b40980..fc38846 100644
 +    }
 +}
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 8fa3a45..292e5d7 100644
+index da62bbb..e645fd4 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -5170,6 +5170,15 @@ fn bubble(
+@@ -5547,6 +5547,15 @@ fn bubble(
      if let Content::DisappearingTimer { seconds } = &message.content {
          return Some(timer_notice(ui, view, message, *seconds));
      }
@@ -139,7 +139,7 @@ index 8fa3a45..292e5d7 100644
      let RunPlace {
          show_sender,
          show_avatar,
-@@ -5323,14 +5332,18 @@ fn bubble(
+@@ -5727,14 +5736,18 @@ fn bubble(
          if view.screen_privacy.hides(what, response.hovered()) {
              widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 10.0);
          }
@@ -166,7 +166,7 @@ index 8fa3a45..292e5d7 100644
          }
      }
      response
-@@ -6828,10 +6841,22 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+@@ -7471,10 +7484,22 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
          .x
  }
  
@@ -190,7 +190,7 @@ index 8fa3a45..292e5d7 100644
      match (deleted, message.edited) {
          (true, true) => Some("deleted · edited"),
          (true, false) => Some("deleted"),
-@@ -9046,6 +9071,9 @@ fn content(
+@@ -9901,6 +9926,9 @@ fn content(
              call_entry(ui, &palette, &entry, view.locale, tint, width, reserve)
          }
          Content::Revoked => {
@@ -200,13 +200,13 @@ index 8fa3a45..292e5d7 100644
              mirrored_row(
                  ui,
                  own,
-@@ -9053,12 +9081,22 @@ fn content(
+@@ -9908,12 +9936,27 @@ fn content(
                      theme::icon(ui, Icon::Ban, 14.0, palette.dim);
                  },
                  |ui| {
 -                    theme::text(
 -                        ui,
--                        "This message was deleted",
+-                        crate::i18n::gettext(view.locale, "This message was deleted"),
 -                        theme::regular(13.5),
 -                        palette.secondary,
 -                    );
@@ -217,11 +217,16 @@ index 8fa3a45..292e5d7 100644
 +                            theme::regular(13.5),
 +                            palette.secondary,
 +                        );
-+                        theme::text(ui, "Show", theme::regular(13.5), palette.accent);
++                        theme::text(
++                            ui,
++                            crate::i18n::gettext(view.locale, "Show"),
++                            theme::regular(13.5),
++                            palette.accent,
++                        );
 +                    } else {
 +                        theme::text(
 +                            ui,
-+                            "This message was deleted",
++                            crate::i18n::gettext(view.locale, "This message was deleted"),
 +                            theme::regular(13.5),
 +                            palette.secondary,
 +                        );
@@ -230,10 +235,10 @@ index 8fa3a45..292e5d7 100644
              );
              None
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index cd01f8f..35a842c 100644
+index 3709d5d..d3cb7f3 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -438,7 +438,7 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -466,7 +466,7 @@ fn sections(app: &App) -> Vec<Section> {
          translated(locale, "Cover deleted messages"),
          translated(
              locale,

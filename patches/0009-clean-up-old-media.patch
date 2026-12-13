@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 7835705..3fddf49 100644
+index a135de7..88d1fb3 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -10463,6 +10463,8 @@ impl App {
+@@ -11697,6 +11697,8 @@ impl App {
              self.window_focused = false;
          }
          self.report_presence();
@@ -12,10 +12,10 @@ index 7835705..3fddf49 100644
          self.track_focus(ctx, Instant::now());
          self.handle_tray();
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index a494ee6..5a5844e 100644
+index 8d479e5..788ac67 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1221,6 +1221,12 @@ pub async fn run(
+@@ -1543,6 +1543,12 @@ pub async fn run(
                          worker.send_scheduled(item).await;
                      }
                  }
@@ -28,7 +28,7 @@ index a494ee6..5a5844e 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -2560,8 +2566,21 @@ impl Worker {
+@@ -3205,8 +3211,21 @@ impl Worker {
      fn measure_storage(&mut self, token: u64, clear: bool) {
          let dir = self.dirs.media_cache_dir();
          let commands = self.commands.clone();
@@ -52,10 +52,10 @@ index a494ee6..5a5844e 100644
              }
              let stats = match measure_media(&dir) {
 diff --git a/src/lib.rs b/src/lib.rs
-index 0d65ad6..65f89b4 100644
+index 101614c..e875ebe 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -35,6 +35,7 @@ pub mod lottie;
+@@ -39,6 +39,7 @@ pub mod lottie;
  #[cfg(target_os = "macos")]
  pub mod macos;
  pub mod markup;
@@ -200,10 +200,10 @@ index 0000000..5af1026
 +    failed.map_or(Ok(()), Err)
 +}
 diff --git a/src/settings.rs b/src/settings.rs
-index 2399077..23dc658 100644
+index a23e543..318478d 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -601,6 +601,8 @@ pub struct Settings {
+@@ -614,6 +614,8 @@ pub struct Settings {
      pub screen_privacy: ScreenPrivacy,
      /// Patched build: never tell WhatsApp this window is online.
      pub ghost_mode: bool,
@@ -212,7 +212,7 @@ index 2399077..23dc658 100644
  }
  
  impl Default for Settings {
-@@ -660,6 +662,7 @@ impl Default for Settings {
+@@ -673,6 +675,7 @@ impl Default for Settings {
              window_maximized: false,
              screen_privacy: ScreenPrivacy::default(),
              ghost_mode: false,
@@ -221,10 +221,10 @@ index 2399077..23dc658 100644
      }
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 8a9ba72..a9b1118 100644
+index e5292fe..63e55dc 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -868,6 +868,15 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -917,6 +917,15 @@ fn sections(app: &App) -> Vec<Section> {
          ],
          storage_usage,
      );

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 771857f..9996125 100644
+index 60308c3..048888a 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -9263,6 +9263,10 @@
+@@ -10263,6 +10263,10 @@ impl App {
                  });
              }
              Action::ToggleSidebar => self.sidebar_visible = !self.sidebar_visible,
@@ -14,10 +14,10 @@ index 771857f..9996125 100644
                  if self.locked_folder {
                      self.close_locked_folder();
 diff --git a/src/model.rs b/src/model.rs
-index 4c6a53b..a89d214 100644
+index 8ce511b..e8b9d44 100644
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -3208,6 +3208,7 @@
+@@ -3513,6 +3513,7 @@ pub enum Action {
      ShowDialog(Dialog),
      CloseDialog,
      ToggleSidebar,
@@ -26,10 +26,10 @@ index 4c6a53b..a89d214 100644
      /// Picks the chip the Calls page's history shows.
      SetCallFilter(CallFilter),
 diff --git a/src/settings.rs b/src/settings.rs
-index 9565e7a..e04cb63 100644
+index 2e9b706..e95e185 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -404,6 +404,57 @@
+@@ -415,6 +415,57 @@ pub enum NotificationSound {
      Custom(std::path::PathBuf),
  }
  
@@ -87,7 +87,7 @@ index 9565e7a..e04cb63 100644
  #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
  #[serde(default)]
  pub struct Settings {
-@@ -548,6 +599,8 @@
+@@ -559,6 +610,8 @@ pub struct Settings {
      pub window_y: Option<f32>,
      /// Whether the window was maximized when it last closed.
      pub window_maximized: bool,
@@ -96,7 +96,7 @@ index 9565e7a..e04cb63 100644
  }
  
  impl Default for Settings {
-@@ -605,6 +658,7 @@
+@@ -616,6 +669,7 @@ impl Default for Settings {
              window_x: None,
              window_y: None,
              window_maximized: false,
@@ -104,7 +104,7 @@ index 9565e7a..e04cb63 100644
          }
      }
  }
-@@ -1218,6 +1272,27 @@
+@@ -1249,6 +1303,27 @@ mod tests {
          assert!(!merged(r#"{"pause_other_media":false}"#));
      }
  
@@ -133,10 +133,47 @@ index 9565e7a..e04cb63 100644
      fn damaged_theme_cache_does_not_discard_other_settings() {
          let settings: Settings = serde_json::from_str(r#"{"custom_theme":"mine.json","custom_theme_cache":{"damaged":true},"enter_sends":false}"#).unwrap();
 diff --git a/src/ui/chats.rs b/src/ui/chats.rs
-index 20dfae7..ed0ec85 100644
+index bbc411b..fe40949 100644
 --- a/src/ui/chats.rs
 +++ b/src/ui/chats.rs
-@@ -1315,6 +1315,18 @@
+@@ -946,6 +946,12 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) ->
+     );
+     theme::reveal_focus(&response);
+     let spoken = format!("{}, {}", row.title, row.account_name);
++    let privacy = &app.settings.screen_privacy;
++    let hidden_avatar =
++        privacy.hides(crate::settings::ScreenPrivacyWhat::Avatar, response.hovered());
++    let hidden_name = privacy.hides(crate::settings::ScreenPrivacyWhat::Name, response.hovered());
++    let hidden_preview =
++        privacy.hides(crate::settings::ScreenPrivacyWhat::Preview, response.hovered());
+     response.widget_info(|| {
+         egui::WidgetInfo::selected(
+             egui::Role::Button,
+@@ -980,6 +986,8 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) ->
+                 community: None,
+                 muted: row.muted,
+                 pinned: false,
++                hidden_avatar,
++                hidden_name,
+             },
+         );
+         // The account it came to, ringed in the row's own colour, where
+@@ -1029,6 +1037,14 @@ fn all_unread_row(app: &App, ui: &mut egui::Ui, row: &crate::app::UnreadRow) ->
+             1,
+         );
+         preview.paint(ui, pos2(left + account_width, line_y), preview_color);
++        if hidden_preview {
++            widgets::privacy_cover(
++                ui,
++                Rect::from_min_size(pos2(left + account_width, line_y), preview.size()),
++                palette.surface_hover,
++                6.0,
++            );
++        }
+     }
+     response
+         .on_hover_cursor(egui::CursorIcon::PointingHand)
+@@ -1634,6 +1650,18 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
          Sense::click(),
      );
      theme::reveal_focus(&response);
@@ -155,7 +192,7 @@ index 20dfae7..ed0ec85 100644
      if ui.is_rect_visible(rect) {
          if response.hovered() {
              widgets::row_highlight(ui, &palette, rect, palette.surface_hover);
-@@ -1330,6 +1342,9 @@
+@@ -1649,6 +1677,9 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
              &hit.chat,
              picture.as_deref(),
          );
@@ -165,7 +202,7 @@ index 20dfae7..ed0ec85 100644
          let left = rect.left() + 76.0;
          let right = rect.right() - 14.0;
          let stamp_galley = ui.painter().layout_no_wrap(
-@@ -1346,9 +1361,18 @@
+@@ -1665,9 +1696,18 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
          let name_width = (right - stamp_galley.size().x - 8.0 - left).max(0.0);
          let name = widgets::line(ui, &title, theme::medium(14.5), palette.text, name_width, 1);
          name.paint(ui, pos2(left, name_top), palette.text);
@@ -184,7 +221,7 @@ index 20dfae7..ed0ec85 100644
          if hit.from_me {
              let who = widgets::line(
                  ui,
-@@ -1360,6 +1384,7 @@
+@@ -1679,6 +1719,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
              );
              who.paint(ui, pos2(x, line_y), palette.dim);
              x += who.size().x;
@@ -192,7 +229,7 @@ index 20dfae7..ed0ec85 100644
          } else if crate::model::ChatKind::from_id(&hit.chat) == crate::model::ChatKind::Group {
              let sender = app.display_name_or(&hit.sender, hit.sender_name.as_deref());
              let first = app.short_name(&hit.sender, &sender);
-@@ -1373,6 +1398,7 @@
+@@ -1692,6 +1733,7 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
              );
              who.paint(ui, pos2(x, line_y), palette.dim);
              x += who.size().x;
@@ -200,7 +237,7 @@ index 20dfae7..ed0ec85 100644
          }
          let words = widgets::line(
              ui,
-@@ -1383,6 +1409,13 @@
+@@ -1702,6 +1744,13 @@ fn hit_row(app: &mut App, ui: &mut egui::Ui, hit: &Message) {
              1,
          );
          words.paint(ui, pos2(x, line_y), palette.dim);
@@ -214,7 +251,7 @@ index 20dfae7..ed0ec85 100644
      }
      let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
      if response.clicked() {
-@@ -1508,6 +1541,17 @@
+@@ -1827,6 +1876,17 @@ fn person_row(
              Rect::from_center_size(pos2(rect.left() + 38.0, rect.center().y), Vec2::splat(48.0));
          let picture = app.avatar(id);
          widgets::paint_avatar(ui, &palette, avatar_rect, name, id, picture.as_deref());
@@ -232,7 +269,7 @@ index 20dfae7..ed0ec85 100644
          let left = rect.left() + 76.0;
          let name_line = widgets::line(
              ui,
-@@ -1518,6 +1562,14 @@
+@@ -1837,6 +1897,14 @@ fn person_row(
              1,
          );
          name_line.paint(ui, pos2(left, rect.top() + 14.0), palette.text);
@@ -247,7 +284,7 @@ index 20dfae7..ed0ec85 100644
          if let Some(detail) = detail {
              let phone_line = widgets::line(
                  ui,
-@@ -1528,6 +1580,14 @@
+@@ -1847,6 +1915,14 @@ fn person_row(
                  1,
              );
              phone_line.paint(ui, pos2(left, rect.top() + 38.0), palette.dim);
@@ -262,7 +299,7 @@ index 20dfae7..ed0ec85 100644
          }
      }
      response.on_hover_cursor(egui::CursorIcon::PointingHand)
-@@ -1551,6 +1611,19 @@
+@@ -1871,6 +1947,19 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
          Sense::click(),
      );
      theme::reveal_focus(&response);
@@ -282,41 +319,22 @@ index 20dfae7..ed0ec85 100644
      // The preview area and the whole last message, when the row cuts it short.
      let mut full_preview: Option<(Rect, String, String)> = None;
      response.widget_info(|| {
-@@ -1578,7 +1651,10 @@
-             &chat.id,
-             picture.as_deref(),
+@@ -1910,11 +1999,14 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
+                 community: community
+                     .as_ref()
+                     .map(|(name, color)| (name.as_str(), *color)),
++                hidden_avatar,
++                hidden_name,
+                 muted,
+                 pinned: chat.pinned,
+             },
          );
-+        if hidden_avatar {
-+            widgets::privacy_cover(ui, avatar_rect, palette.surface_hover, 24.0);
-+        }
-         if chat.disappearing_timer().is_some() {
-             widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
-         }
- 
-@@ -1612,6 +1688,14 @@
-         };
-         let name = widgets::line(ui, &title, name_font, palette.text, name_width, 1);
-         name.paint(ui, pos2(left, name_top), palette.text);
-+        if hidden_name {
-+            widgets::privacy_cover(
-+                ui,
-+                Rect::from_min_size(pos2(left, name_top), name.size()),
-+                palette.surface_hover,
-+                6.0,
-+            );
-+        }
- 
-         // Leave room for badges beside the latest-message preview.
-         let mut badge_right = right;
-@@ -1648,6 +1732,7 @@
-             badge_right -= 20.0;
-         }
          let mut x = left;
 +        let mut cover_left = x;
          let typing = app.typing_in(&chat.id);
-         let preview_color = if unread && !muted {
-             palette.secondary
-@@ -1688,6 +1773,7 @@
+         let preview = if !typing.is_empty() {
+             let recording = typing[0].2 == ChatActivity::RecordingAudio;
+@@ -1951,6 +2043,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
              let width = label.size().x;
              label.paint(ui, pos2(x, line_y), palette.accent);
              x += width;
@@ -324,7 +342,7 @@ index 20dfae7..ed0ec85 100644
              widgets::line(
                  ui,
                  &draft,
-@@ -1713,6 +1799,7 @@
+@@ -1976,6 +2069,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                      ),
                  );
                  x += 20.0;
@@ -332,13 +350,15 @@ index 20dfae7..ed0ec85 100644
              } else if chat.is_group() {
                  let sender = app.display_name_or(&last.sender, last.sender_name.as_deref());
                  let first = app.short_name(&last.sender, &sender);
-@@ -1728,4 +1815,5 @@
+@@ -1991,6 +2085,7 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
                  let width = sender.size().x;
                  sender.paint(ui, pos2(x, line_y), preview_color);
                  x += width;
 +                cover_left = x;
              }
-@@ -1756,6 +1844,16 @@
+             // The row runs the message's lines together, as WhatsApp and
+             // Telegram do, so a short first line reads on to an ellipsis
+@@ -2019,6 +2114,16 @@ fn row(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> egui::Response {
              widgets::line(ui, "", theme::regular(13.0), preview_color, 1.0, 1)
          };
          preview.paint(ui, pos2(x, line_y), preview_color);
@@ -355,10 +375,46 @@ index 20dfae7..ed0ec85 100644
      }
      let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
      if let Some((area, prefix, full)) = full_preview {
-@@ -2068,5 +2166,13 @@
-         ui.allocate_exact_size(vec2(ui.available_width(), COMPACT_CELL), Sense::click());
-     // A short window leaves the rail's avatars little more than one row.
-     theme::reveal_focus_in(ui, &response);
+@@ -2066,6 +2171,10 @@ struct RowHead<'a> {
+     community: Option<(&'a str, egui::Color32)>,
+     muted: bool,
+     pinned: bool,
++    /// Patched build: Screen privacy covers the avatar until hovered.
++    hidden_avatar: bool,
++    /// Patched build: Screen privacy covers the name until hovered.
++    hidden_name: bool,
+ }
+ 
+ /// Where a row's preview line goes, once [`paint_row_head`] drew the rest.
+@@ -2091,6 +2200,9 @@ fn paint_row_head(
+     }
+     let avatar_rect = row_avatar(rect);
+     widgets::paint_avatar(ui, palette, avatar_rect, head.title, head.id, head.picture);
++    if head.hidden_avatar {
++        widgets::privacy_cover(ui, avatar_rect, palette.surface_hover, 24.0);
++    }
+     if head.disappearing {
+         widgets::paint_disappearing_badge(ui, palette, avatar_rect);
+     }
+@@ -2149,6 +2261,14 @@ fn paint_row_head(
+     let name_width = (name_right - left).max(0.0);
+     let name = widgets::line(ui, head.title, name_font, palette.text, name_width, 1);
+     name.paint(ui, pos2(left, name_top), palette.text);
++    if head.hidden_name {
++        widgets::privacy_cover(
++            ui,
++            Rect::from_min_size(pos2(left, name_top), name.size()),
++            palette.surface_hover,
++            6.0,
++        );
++    }
+ 
+     // Leave room for badges beside the latest-message preview.
+     let mut badge_right = right;
+@@ -2499,6 +2619,14 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
+     if reveal {
+         theme::reveal_focus_in(ui, &response);
+     }
 +    let hidden_avatar = app.settings.screen_privacy.hides(
 +        crate::settings::ScreenPrivacyWhat::Avatar,
 +        response.hovered(),
@@ -369,7 +425,8 @@ index 20dfae7..ed0ec85 100644
 +        .hides(crate::settings::ScreenPrivacyWhat::Name, response.hovered());
      response.widget_info(|| {
          egui::WidgetInfo::selected(
-@@ -2094,7 +2200,10 @@
+             egui::Role::Button,
+@@ -2525,6 +2653,9 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
              &chat.id,
              picture.as_deref(),
          );
@@ -379,8 +436,7 @@ index 20dfae7..ed0ec85 100644
          if chat.disappearing_timer().is_some() {
              widgets::paint_disappearing_badge(ui, &palette, avatar_rect);
          }
-         if selected {
-@@ -2124,9 +2233,10 @@
+@@ -2555,9 +2686,10 @@ fn compact_row(app: &mut App, ui: &mut egui::Ui, chat: &Chat, reveal: bool) -> e
      }
      ui.ctx()
          .data_mut(|data| data.insert_temp(compact_chat_id(&chat.id), response.rect));
@@ -395,10 +451,10 @@ index 20dfae7..ed0ec85 100644
          app.actions.push(Action::OpenChat(chat.id.clone()));
      }
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 93aad74..9e9b0df 100644
+index c5df18f..2834971 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,7 @@ use crate::model::{
      Action, Chat, ChatActivity, ChatId, Content, Delivery, Dialog, LinkPreview, Media, MediaState,
      Message, PickerTab, Scroll,
  };
@@ -406,7 +462,7 @@ index 93aad74..9e9b0df 100644
  use crate::theme::{self, Icon, Palette};
  use crate::wallpaper;
  
-@@ -500,6 +501,7 @@
+@@ -497,6 +498,7 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                  let mut text = Rect::NOTHING;
                  let mut avatar = Rect::NOTHING;
                  // Treat the avatar, name, and subtitle as one info button.
@@ -414,7 +470,7 @@ index 93aad74..9e9b0df 100644
                  let block = ui
                      .scope(|ui| {
                          // Fix the child height before centering its contents.
-@@ -526,6 +528,8 @@
+@@ -523,6 +525,8 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                                          avatar_response.rect,
                                      );
                                  }
@@ -423,7 +479,7 @@ index 93aad74..9e9b0df 100644
                                  // Room for the name's glass pill to clear the avatar.
                                  ui.add_space(if palette.vibrant() { 14.0 } else { 4.0 });
                                  ui.vertical(|ui| {
-@@ -644,6 +648,25 @@
+@@ -641,6 +645,25 @@ fn header(app: &mut App, ui: &mut egui::Ui, chat: &Chat) -> Rect {
                  if block.clicked() {
                      app.actions.push(Action::OpenInfo(chat.id.clone()));
                  }
@@ -449,7 +505,7 @@ index 93aad74..9e9b0df 100644
                  // The item and the width that has to hold it are measured from
                  // the same localized label: a translation wider than the
                  // English one would otherwise be clipped.
-@@ -2585,6 +2608,23 @@
+@@ -2693,6 +2716,23 @@ fn reply_strip(app: &mut App, ui: &mut egui::Ui, quoted: &Message) {
      });
      ui.ctx()
          .data_mut(|data| data.insert_temp(reply_strip_id(), strip.response.rect));
@@ -473,7 +529,7 @@ index 93aad74..9e9b0df 100644
      strip_gap(ui);
  }
  
-@@ -2728,6 +2768,7 @@
+@@ -2836,6 +2876,7 @@ struct View<'a> {
      avatars: &'a HashMap<String, Option<PathBuf>>,
      contacts: &'a HashMap<String, crate::model::Contact>,
      now: i64,
@@ -481,7 +537,7 @@ index 93aad74..9e9b0df 100644
      /// Animate media only while this window is active.
      animate: bool,
      /// The motion photo of this chat whose clip plays.
-@@ -3193,6 +3234,7 @@
+@@ -3323,6 +3364,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
          avatars: &avatars,
          contacts: &app.contacts,
          now: crate::util::now(),
@@ -489,7 +545,7 @@ index 93aad74..9e9b0df 100644
          animate: app.window_focused,
          motion_playing: app
              .motion_playing
-@@ -4692,7 +4734,12 @@
+@@ -4870,7 +4912,12 @@ fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String,
              let count = typers.len().min(3);
              let step = SENDER_AVATAR * 0.6;
              let width = SENDER_AVATAR + step * (count.saturating_sub(1)) as f32;
@@ -503,7 +559,7 @@ index 93aad74..9e9b0df 100644
              if ui.is_rect_visible(rect) {
                  for (index, (id, name, _)) in typers.iter().take(count).enumerate() {
                      let avatar = Rect::from_min_size(
-@@ -4715,6 +4762,14 @@
+@@ -4893,6 +4940,14 @@ fn typing_bubble(ui: &mut egui::Ui, view: &View<'_>, typers: &[(String, String,
                          id,
                          view.avatars.get(id).and_then(|picture| picture.as_deref()),
                      );
@@ -518,7 +574,7 @@ index 93aad74..9e9b0df 100644
                  }
              }
              ui.add_space(2.0);
-@@ -5174,6 +5229,9 @@
+@@ -5359,6 +5414,9 @@ fn bubble(
                      };
                      let avatar = ui.interact(rect, id.with("avatar"), Sense::CLICK);
                      theme::focus_outline(ui, avatar.id, rect, SENDER_AVATAR / 2.0);
@@ -528,7 +584,7 @@ index 93aad74..9e9b0df 100644
                      if avatar
                          .on_hover_cursor(egui::CursorIcon::PointingHand)
                          .clicked()
-@@ -5192,6 +5250,14 @@
+@@ -5377,6 +5435,14 @@ fn bubble(
                                  .get(&message.sender)
                                  .and_then(|picture| picture.as_deref()),
                          );
@@ -543,7 +599,7 @@ index 93aad74..9e9b0df 100644
                      }
                  });
              } else {
-@@ -5246,9 +5312,25 @@
+@@ -5432,9 +5498,25 @@ fn bubble(
              }
          },
      );
@@ -569,20 +625,20 @@ index 93aad74..9e9b0df 100644
  /// Clamps message-selection drags to the view while the pointer is outside it.
  /// This keeps a row under the pointer during edge scrolling. The input hook
  /// adjusts positions before egui processes them, using the previous frame's
-@@ -5863,6 +5945,12 @@
-                     theme::semibold(13.0),
-                     palette.sender(crate::util::hue(&message.sender)),
-                 );
-+                if view
-+                    .screen_privacy
-+                    .hides(ScreenPrivacyWhat::Name, ui.rect_contains_pointer(response.rect))
-+                {
-+                    widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 6.0);
-+                }
-                 let response = ui
-                     .interact(
-                         response.rect,
-@@ -6509,7 +6597,20 @@
+@@ -6079,6 +6161,12 @@ fn bubble_frame(
+                 theme::semibold(13.0),
+                 palette.sender(crate::util::hue(&message.sender)),
+             );
++            if view
++                .screen_privacy
++                .hides(ScreenPrivacyWhat::Name, ui.rect_contains_pointer(response.rect))
++            {
++                widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 6.0);
++            }
+             let response = ui
+                 .interact(
+                     response.rect,
+@@ -6879,7 +6967,20 @@ fn quote_block(
                  |ui| {
                      ui.set_width(inner_width);
                      ui.spacing_mut().item_spacing.y = 1.0;
@@ -604,7 +660,7 @@ index 93aad74..9e9b0df 100644
                      widgets::rich_text(ui, &summary, theme::regular(12.5), colours.text);
                  },
              );
-@@ -7410,6 +7511,7 @@
+@@ -7935,6 +8036,7 @@ pub(crate) fn list_menu(
          avatars: &avatars,
          contacts: &app.contacts,
          now: crate::util::now(),
@@ -612,7 +668,7 @@ index 93aad74..9e9b0df 100644
          // A row drawn outside the conversation holds still.
          animate: false,
          player: &app.player,
-@@ -13803,6 +13905,7 @@
+@@ -14694,6 +14796,7 @@ END:VCARD"
              avatars: &avatars,
              contacts: &app.contacts,
              now: 0,
@@ -621,10 +677,10 @@ index 93aad74..9e9b0df 100644
              player: &app.player,
              voice_speed: app.settings.voice_speed,
 diff --git a/src/ui/keys.rs b/src/ui/keys.rs
-index 09630a2..9dacfe4 100644
+index 8446142..3da3b3f 100644
 --- a/src/ui/keys.rs
 +++ b/src/ui/keys.rs
-@@ -130,4 +130,9 @@
+@@ -147,6 +147,11 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
              key(Modifiers::COMMAND, Key::E, archive);
          }
          key(Modifiers::COMMAND, Key::B, Action::ToggleSidebar);
@@ -634,7 +690,9 @@ index 09630a2..9dacfe4 100644
 +            Action::ToggleScreenPrivacy,
 +        );
          key(Modifiers::COMMAND, Key::Comma, Action::ToggleSettings);
-@@ -1123,6 +1128,7 @@
+         key(Modifiers::COMMAND, Key::W, Action::CloseWindow);
+         key(
+@@ -1201,6 +1206,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
      ("Ctrl+N", "New chat or message yourself"),
      ("Ctrl+E", "Archive or unarchive the open chat"),
      ("Ctrl+Shift+A", "Switch to the next linked number"),
@@ -643,10 +701,10 @@ index 09630a2..9dacfe4 100644
          "Ctrl+V",
          "Paste text, or stage a picture from the clipboard",
 diff --git a/src/ui/polls.rs b/src/ui/polls.rs
-index a63335d..5593d76 100644
+index 173cceb..c7e2314 100644
 --- a/src/ui/polls.rs
 +++ b/src/ui/polls.rs
-@@ -555,7 +555,7 @@
+@@ -555,7 +555,7 @@ pub fn results(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                      ui.add_space(4.0);
                      ui.horizontal(|ui| {
                          let picture = app.avatar(&voter.id);
@@ -655,7 +713,7 @@ index a63335d..5593d76 100644
                              ui,
                              &palette,
                              &voter.name,
-@@ -563,8 +563,35 @@
+@@ -563,8 +563,35 @@ pub fn results(app: &mut App, ui: &mut egui::Ui, chat: &str, id: &str) {
                              34.0,
                              picture.as_deref(),
                          );
@@ -693,10 +751,10 @@ index a63335d..5593d76 100644
                                  ui,
                                  crate::util::moment_stamp(app.locale, voter.timestamp),
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 6acb516..b5d7d8b 100644
+index f303354..55173f3 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -904,6 +904,11 @@
+@@ -940,11 +940,17 @@ fn sections(app: &App) -> Vec<Section> {
          |ui, app| about(app, ui),
      );
  
@@ -708,14 +766,13 @@ index 6acb516..b5d7d8b 100644
      vec![
          appearance,
          chats,
-@@ -910,5 +915,6 @@
          notifications,
          privacy,
 +        screen_privacy,
          system,
          account_section,
          files,
-@@ -916,6 +922,46 @@
+@@ -952,6 +958,46 @@ fn sections(app: &App) -> Vec<Section> {
      ]
  }
  
@@ -763,10 +820,10 @@ index 6acb516..b5d7d8b 100644
  /// that sets, changes, or removes the password.
  fn app_lock_rows(app: &App, privacy: &mut Section) {
 diff --git a/src/ui/widgets.rs b/src/ui/widgets.rs
-index 7cbf98c..c1bbfb1 100644
+index eb9515f..db0b725 100644
 --- a/src/ui/widgets.rs
 +++ b/src/ui/widgets.rs
-@@ -38,6 +38,12 @@
+@@ -82,6 +82,12 @@ pub fn paragraph(
      }
  }
  

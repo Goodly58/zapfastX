@@ -1,15 +1,16 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d6340e8..5f4e3a6 100644
+index 9179a26..ee1a47c 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1118,5 +1118,6 @@
+@@ -1431,6 +1431,7 @@ pub async fn run(
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
 +    crate::kept_edits::load(&worker.archive);
      worker.backfill();
-     worker.backfill_lottie_stickers();
-@@ -5411,6 +5412,12 @@
+     worker.backfill_wrapped_stickers();
+     worker.backfill_extended_polls();
+@@ -6041,6 +6042,12 @@ impl Worker {
                          let existing = self.archive.message(&chat, &target).ok().flatten();
                          if let Some(existing) = &existing {
                              content.keep_local_paths(&existing.content);
@@ -118,16 +119,19 @@ diff --git a/src/lib.rs b/src/lib.rs
 index f9baef0..8a8ff7c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -36,3 +36,4 @@
+@@ -33,6 +33,7 @@ pub mod i18n;
+ pub mod image_cache;
+ pub mod image_preview;
+ pub mod ime;
 +pub mod kept_edits;
  pub mod kept_revokes;
  pub mod lottie;
  #[cfg(target_os = "macos")]
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 9e9b0df..48c0e0f 100644
+index 2834971..c06653c 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -6869,6 +6869,25 @@
+@@ -7249,6 +7249,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
      }
  }
  
@@ -151,9 +155,9 @@ index 9e9b0df..48c0e0f 100644
 +}
 +
  /// Width of the message footer, including the room its marks take.
- fn footer_width(ui: &egui::Ui, message: &Message, starred: bool, pinned: bool) -> f32 {
-     let font = theme::regular(11.0);
-@@ -7189,11 +7208,23 @@
+ fn footer_width(
+     ui: &egui::Ui,
+@@ -7597,11 +7616,23 @@ fn footer(
      }
      if let Some(edited) = edited {
          x -= edited.size().x + 4.0;
@@ -170,7 +174,7 @@ index 9e9b0df..48c0e0f 100644
 +            && let Some(versions) = crate::kept_edits::versions(&message.chat, &message.id)
 +        {
 +            let response = ui
-+                .interact(label, ui.id().with(("edited", &message.id)), Sense::hover())
++                .interact(label, ui.scope_id().with(("edited", &message.id)), Sense::hover())
 +                .on_hover_cursor(egui::CursorIcon::Help);
 +            // Opens at once, without the usual tooltip delay.
 +            if response.hovered() {

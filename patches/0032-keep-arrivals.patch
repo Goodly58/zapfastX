@@ -1,8 +1,8 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index f76889da..aa223daa 100644
+index 1ce4cb9..313c7c0 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
-@@ -12,6 +12,8 @@
+@@ -13,6 +13,8 @@ use crate::model::{
  };
  
  mod album_quotes;
@@ -11,7 +11,7 @@ index f76889da..aa223daa 100644
  mod broadcast_lists;
  pub use broadcast_lists::Adopted;
  mod calls;
-@@ -552,6 +554,8 @@
+@@ -677,6 +679,8 @@ impl Archive {
              let _ = self
                  .connection
                  .execute_batch("ROLLBACK TO outer_batch; RELEASE outer_batch");
@@ -22,7 +22,7 @@ index f76889da..aa223daa 100644
          Ok(())
 diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
 new file mode 100644
-index 00000000..0f569a5c
+index 0000000..0f569a5
 --- /dev/null
 +++ b/src/archive/arrivals.rs
 @@ -0,0 +1,297 @@
@@ -324,16 +324,18 @@ index 00000000..0f569a5c
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 84695f03..132b5668 100644
+index d517cac..8140e3c 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -39,4 +39,5 @@
+@@ -39,6 +39,7 @@ use whatsapp_rust::waproto::protobuf::Message as _;
  use whatsapp_rust::{MediaRetryResult, MediaReuploadRequest};
  
  mod archive_chats;
 +mod arrivals;
  mod blocking;
-@@ -921,6 +922,20 @@
+ mod bot_names;
+ mod bot_replies;
+@@ -1245,6 +1246,20 @@ pub async fn run(
              }
          }
      };
@@ -354,7 +356,7 @@ index 84695f03..132b5668 100644
      // No send runs yet, so one still noted was cut off when ZapFast last quit.
      match archive.fail_cut_off_sends() {
          Ok(0) => {}
-@@ -1113,9 +1128,12 @@
+@@ -1442,9 +1457,12 @@ pub async fn run(
          early: Default::default(),
          link_watch: Default::default(),
          heartbeat,
@@ -367,7 +369,7 @@ index 84695f03..132b5668 100644
      crate::kept_revokes::load(&worker.archive);
      crate::group_mentions::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
-@@ -1262,6 +1280,8 @@
+@@ -1591,6 +1609,8 @@ pub async fn run(
                  worker.pump_poll_votes();
                  worker.pump_poll_history();
                  worker.pump_prefetch();
@@ -376,7 +378,7 @@ index 84695f03..132b5668 100644
                  worker.expire_timer_acks();
                  worker.prune_waiting_receipts();
                  worker.reconcile_call().await;
-@@ -1298,7 +1318,9 @@
+@@ -1627,7 +1647,9 @@ impl Worker {
              };
              self.runtime_event(event).await;
          }
@@ -387,7 +389,7 @@ index 84695f03..132b5668 100644
      }
  
      /// Handles one event from the protocol runtime.
-@@ -1312,6 +1334,10 @@
+@@ -1641,6 +1663,10 @@ impl Worker {
              .into(),
              _ => std::borrow::Cow::Borrowed("handling a runtime event"),
          });
@@ -398,7 +400,7 @@ index 84695f03..132b5668 100644
          match event {
              RuntimeEvent::WhatsApp { session, event } => {
                  self.whatsapp_event(session, event).await;
-@@ -1461,6 +1487,8 @@
+@@ -1801,6 +1827,8 @@ fn privacy_backoff(attempts: u32) -> Duration {
  
  struct UiEvents {
      sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -407,7 +409,7 @@ index 84695f03..132b5668 100644
      generation: u64,
      /// The account session this connection belongs to: its events reach the
      /// worker only while that session is still the worker's.
-@@ -1469,6 +1497,10 @@
+@@ -1809,6 +1837,10 @@ struct UiEvents {
  
  impl wa_events::EventHandler for UiEvents {
      fn handle_event(&self, event: Arc<wa_events::Event>) {
@@ -418,7 +420,7 @@ index 84695f03..132b5668 100644
          let event = if matches!(
              event.as_ref(),
              wa_events::Event::DeleteMessageForMeUpdate(_)
-@@ -1604,6 +1636,8 @@
+@@ -1961,6 +1993,8 @@ struct Worker {
      early: early_events::EarlyEvents,
      /// Notices a link that stays open after a sleep but carries nothing.
      link_watch: link_watch::LinkWatch,
@@ -427,7 +429,7 @@ index 84695f03..132b5668 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -3298,6 +3332,7 @@
+@@ -3884,6 +3918,7 @@ impl Worker {
              )
              .with_event_handler(UiEvents {
                  sender,
@@ -435,7 +437,7 @@ index 84695f03..132b5668 100644
                  generation: self.privacy_generation,
                  session: self.account_session,
              })
-@@ -4861,6 +4896,8 @@
+@@ -5522,6 +5557,8 @@ impl Worker {
          if let Err(error) = self.archive.clear() {
              log::warn!("could not clear the archive: {error}");
          }
@@ -444,7 +446,7 @@ index 84695f03..132b5668 100644
          self.lid_to_pn.clear();
          self.contacts.clear();
          self.group_info_requested.clear();
-@@ -21096,6 +21133,7 @@
+@@ -23371,6 +23408,7 @@ mod receipt_tests {
              early: Default::default(),
              link_watch: Default::default(),
              heartbeat: Default::default(),
@@ -452,7 +454,7 @@ index 84695f03..132b5668 100644
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-@@ -26923,6 +26961,7 @@
+@@ -29510,6 +29548,7 @@ mod chat_removal_tests {
          let (sender, mut inbox) = mpsc::unbounded_channel();
          let old = UiEvents {
              sender: sender.clone(),
@@ -460,7 +462,7 @@ index 84695f03..132b5668 100644
              generation: 0,
              session: worker.account_session,
          };
-@@ -26955,6 +26994,7 @@
+@@ -29542,6 +29581,7 @@ mod chat_removal_tests {
          assert_eq!(stored(&worker, CHAT), ["m100", "m200"]);
          let current = UiEvents {
              sender,
@@ -470,7 +472,7 @@ index 84695f03..132b5668 100644
          };
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
 new file mode 100644
-index 00000000..1ae24282
+index 0000000..fcfbaab
 --- /dev/null
 +++ b/src/backend/worker/arrivals.rs
 @@ -0,0 +1,367 @@
@@ -484,7 +486,7 @@ index 00000000..1ae24282
 +use whatsapp_rust::prelude::{Jid, wa};
 +use whatsapp_rust::types::events as wa_events;
 +use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
-+use whatsapp_rust::waproto::buffa::Message as _;
++use whatsapp_rust::waproto::protobuf::Message as _;
 +
 +use super::{LinkStatus, Worker};
 +use crate::archive::arrivals::{Arrivals, Kept, Key};
@@ -554,7 +556,7 @@ index 00000000..1ae24282
 +            broadcast_list_owner: source.broadcast_list_owner.clone(),
 +            recipient: source.recipient.clone(),
 +            id: info.id.to_string(),
-+            timestamp: info.timestamp.timestamp(),
++            timestamp: info.timestamp.as_secs(),
 +            push_name: info.push_name.to_string(),
 +            media_type: info.media_type.clone(),
 +            resent: info.unavailable_request_id.clone(),

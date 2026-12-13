@@ -1,16 +1,16 @@
 diff --git a/src/app.rs b/src/app.rs
-index 008a0d2..d26ffc6 100644
+index a017d82..9650b31 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -4165,6 +4165,7 @@
+@@ -4808,6 +4808,7 @@ impl App {
+                     self.maybe_notify(&chat, &message);
                  }
              }
-             Event::Incoming { chat, message } => self.maybe_notify(&chat, &message),
 +            Event::Reminder(item) => self.notify_reminder(item),
              Event::Picked {
                  chat,
                  paths,
-@@ -6854,6 +6855,80 @@
+@@ -7632,6 +7633,80 @@ impl App {
          self.backend.send(Command::CancelScheduled(id));
      }
  
@@ -72,6 +72,7 @@ index 008a0d2..d26ffc6 100644
 +        let sound = notification_sound(&self.settings, None, is_group, false);
 +        let waker = self.waker.clone();
 +        self.notifications.show(
++            self.locale,
 +            title,
 +            body,
 +            picture,
@@ -85,13 +86,12 @@ index 008a0d2..d26ffc6 100644
 +            move || waker.wake(),
 +            false,
 +        );
-+        self.wants_attention = true;
 +    }
 +
      /// Snapshots selected mentions before the view queues an attachment send.
      pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
          self.composer_mentions.clone()
-@@ -8343,6 +8418,11 @@
+@@ -9281,6 +9356,11 @@ impl App {
                      shown.state = LinkPreviewState::Dismissed;
                  }
              }
@@ -103,7 +103,7 @@ index 008a0d2..d26ffc6 100644
              Action::SetStar {
                  chat,
                  message,
-@@ -20451,6 +20531,79 @@
+@@ -22677,6 +22757,79 @@ mod tests {
          assert!(reported().is_empty());
      }
  
@@ -184,10 +184,10 @@ index 008a0d2..d26ffc6 100644
      #[test]
      fn ghost_mode_sends_no_typing_indicator() {
 diff --git a/src/backend.rs b/src/backend.rs
-index b31d5a1..a934f5f 100644
+index 1f3d6c7..520f1f3 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -244,6 +244,10 @@
+@@ -248,6 +248,10 @@ pub enum Command {
      ScheduleKept(u64, Result<Vec<(usize, PathBuf)>, String>),
      /// Patched build: drops a queued message.
      CancelScheduled(u64),
@@ -198,9 +198,9 @@ index b31d5a1..a934f5f 100644
      SendLocation {
          chat: ChatId,
          latitude: f64,
-@@ -1405,6 +1409,8 @@
-         chat: ChatId,
-         message: Box<Message>,
+@@ -1534,6 +1538,8 @@ pub enum Event {
+         /// during history sync.
+         notify: bool,
      },
 +    /// Patched build: a reminder about a message came due.
 +    Reminder(crate::reminders::Reminder),
@@ -208,15 +208,18 @@ index b31d5a1..a934f5f 100644
      /// Message search results with their query, newest first.
      SearchHits {
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 463bbd2..639a475 100644
+index ced51aa..2f8df42 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1130,3 +1130,4 @@
+@@ -1441,6 +1441,7 @@ pub async fn run(
+     crate::kept_revokes::load(&worker.archive);
+     crate::kept_edits::load(&worker.archive);
      crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
 +    crate::reminders::load(&worker.archive, &worker.dirs.id);
      worker.backfill();
-     worker.backfill_lottie_stickers();
-@@ -1238,6 +1239,13 @@
+     worker.backfill_wrapped_stickers();
+     worker.backfill_extended_polls();
+@@ -1551,6 +1552,13 @@ pub async fn run(
                          worker.send_scheduled(item).await;
                      }
                  }
@@ -230,15 +233,15 @@ index 463bbd2..639a475 100644
                  // Patched build: once a day, clean up media downloaded more
                  // than three months ago, when Settings asks for it.
                  let media = worker.dirs.media_cache_dir();
-@@ -4948,6 +4956,7 @@
+@@ -5541,6 +5549,7 @@ impl Worker {
          let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
          // Patched build: the unlinked account's scheduled messages go too.
          crate::scheduled::forget(&self.dirs.id, &self.dirs.state);
 +        crate::reminders::forget(&self.dirs.id);
          self.emit(Event::Chats(Vec::new()));
          self.emit_labels();
-         self.emit(Event::Drafts(Vec::new()));
-@@ -7632,6 +7641,24 @@
+         self.emit_communities();
+@@ -8324,6 +8333,24 @@ impl Worker {
                      self.emit(Event::Error(format!("Could not cancel the scheduled message: {error}")));
                  }
              }
@@ -267,7 +270,7 @@ diff --git a/src/lib.rs b/src/lib.rs
 index d134b4f..3e54e89 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -53,6 +53,7 @@
+@@ -53,6 +53,7 @@ pub mod paths;
  pub mod privacy;
  pub mod proxy;
  pub mod qr;
@@ -276,10 +279,10 @@ index d134b4f..3e54e89 100644
  pub mod scheduled;
  pub mod settings;
 diff --git a/src/model.rs b/src/model.rs
-index 0dd3959..6dd9d1b 100644
+index 101b4a3..69855cc 100644
 --- a/src/model.rs
 +++ b/src/model.rs
-@@ -3061,6 +3061,14 @@
+@@ -3345,6 +3345,14 @@ pub enum Action {
          chat: ChatId,
          id: String,
      },
@@ -545,10 +548,10 @@ index 0000000..478d88d
 +    }
 +}
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 46f2856..5d9e865 100644
+index f033007..da62bbb 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1664,6 +1664,7 @@
+@@ -1689,6 +1689,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                  unsent_voice_strip(app, ui, samples);
              }
              scheduled_strip(app, ui, &chat.id);
@@ -556,7 +559,7 @@ index 46f2856..5d9e865 100644
              if app.editing.is_some() {
                  edit_strip(app, ui);
              } else if let Some(reply_id) = app.reply_to.clone() {
-@@ -2622,6 +2623,67 @@
+@@ -2724,6 +2725,67 @@ fn scheduled_strip(app: &mut App, ui: &mut egui::Ui, chat: &str) {
      strip_gap(ui);
  }
  
@@ -623,8 +626,8 @@ index 46f2856..5d9e865 100644
 +
  /// Patched build: a Send-later menu opened anew starts on today.
  pub(super) fn reset_schedule_day(ctx: &egui::Context) {
-     ctx.data_mut(|data| data.remove::<i64>(egui::Id::new("schedule-day")));
-@@ -2913,6 +2975,8 @@
+     ctx.data_mut(|data| data.remove::<i64>(egui::Id::unique("schedule-day")));
+@@ -3020,6 +3082,8 @@ struct View<'a> {
      starred: Option<&'a HashSet<String>>,
      /// Ids of this chat's pinned messages, for the menu and the bubble mark.
      pins: Option<&'a HashSet<String>>,
@@ -633,7 +636,7 @@ index 46f2856..5d9e865 100644
      /// Active pins of this chat, for the notices in the transcript.
      pin_notices: &'a [crate::archive::Pinned],
      reaction: Option<&'a str>,
-@@ -3350,6 +3414,7 @@
+@@ -3479,6 +3543,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
      // reader is attached, like the rows' labels, once the list's node exists.
      let list_label =
          || crate::a11y::messages_list_label(app.locale, &app.chat_title(chat), chat.is_group());
@@ -641,7 +644,7 @@ index 46f2856..5d9e865 100644
      let view = View {
          palette,
          locale: app.locale,
-@@ -3376,6 +3441,7 @@
+@@ -3505,6 +3570,7 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
              .map(|(_, message)| message.as_str()),
          starred: app.stars.get(&chat.id),
          pins: app.pins.get(&chat.id),
@@ -649,7 +652,7 @@ index 46f2856..5d9e865 100644
          pin_notices: app
              .chat_pins
              .get(&chat.id)
-@@ -7663,7 +7729,10 @@
+@@ -8184,6 +8250,9 @@ fn message_menu_labels(locale: crate::i18n::Locale) -> Vec<String> {
          gettext(locale, "Unstar"),
          gettext(locale, "Pin message"),
          gettext(locale, "Unpin message"),
@@ -659,8 +662,7 @@ index 46f2856..5d9e865 100644
          gettext(locale, "Forward"),
          gettext(locale, "Open in the viewer"),
          gettext(locale, "Select"),
-         gettext(locale, "Copy text"),
-@@ -7723,6 +7792,7 @@
+@@ -8244,6 +8313,7 @@ pub(crate) fn list_menu(
      let mention_names = |id: &str| app.mention_name(id);
      let avatars = HashMap::new();
      let keyboard_navigation = std::cell::Cell::new(false);
@@ -668,7 +670,7 @@ index 46f2856..5d9e865 100644
      let view = View {
          palette: app.palette,
          locale: app.locale,
-@@ -7757,6 +7827,7 @@
+@@ -8278,6 +8348,7 @@ pub(crate) fn list_menu(
          motion_playing: None,
          starred: marks.starred.then_some(&stars),
          pins: app.pins.get(&message.chat),
@@ -676,7 +678,7 @@ index 46f2856..5d9e865 100644
          pin_notices: &[],
      };
      context_menu(ui, &view, message, MenuOrigin::List, actions);
-@@ -7880,6 +7951,41 @@
+@@ -8401,6 +8472,41 @@ fn selection_delete_items(
      }
  }
  
@@ -718,7 +720,7 @@ index 46f2856..5d9e865 100644
  /// Offers actions supported by the selected message, including private replies for eligible group senders.
  fn context_menu(
      ui: &mut egui::Ui,
-@@ -8053,6 +8159,10 @@
+@@ -8574,6 +8680,10 @@ fn context_menu(
              pinned: !pinned,
          });
      }
@@ -729,7 +731,7 @@ index 46f2856..5d9e865 100644
      if crate::app::can_select(&message.content)
          && item(
              ui,
-@@ -14164,6 +14274,7 @@
+@@ -15051,6 +15161,7 @@ END:VCARD"
              motion_playing: None,
              starred: None,
              pins: None,

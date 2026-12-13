@@ -1,8 +1,8 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 7d129c42..1d1397e0 100644
+index 042703a..ebb4ec4 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -49,6 +49,8 @@
+@@ -52,6 +52,8 @@ mod device_store;
  mod disappearing;
  mod download_folders;
  mod early_events;
@@ -11,7 +11,7 @@ index 7d129c42..1d1397e0 100644
  use early_events::WaitingReaction;
  mod favorite_chats;
  mod group_admin;
-@@ -10816,6 +10818,11 @@
+@@ -11959,6 +11961,11 @@ impl Worker {
          };
          let dir = self.download_dir(&chat);
          let cache = self.dirs.media_cache_dir();
@@ -23,7 +23,7 @@ index 7d129c42..1d1397e0 100644
          // In the reader's own folder a document keeps the name it was sent
          // with (#363); the cache keeps names unique by message.
          let own_folder = dir != self.dirs.media_cache_dir();
-@@ -10834,8 +10841,10 @@
+@@ -11977,15 +11984,16 @@ impl Worker {
              )
          });
          tokio::spawn(async move {
@@ -36,7 +36,6 @@ index 7d129c42..1d1397e0 100644
              let named = file_name
                  .as_deref()
                  .filter(|_| own_folder)
-@@ -10842,7 +10851,6 @@
                  .and_then(|name| named_media_path(&dir, &mime, name));
              let keep_others = named.is_some();
 -            let path = named
@@ -45,7 +44,7 @@ index 7d129c42..1d1397e0 100644
              let result = with_attachment_deadline(deadline, async {
                  match fetch_attachment(
                      &client,
-@@ -14805,10 +14813,13 @@
+@@ -16333,10 +16341,13 @@ pub(super) async fn file_outbound(
          };
          None
      } else {
@@ -63,7 +62,7 @@ index 7d129c42..1d1397e0 100644
          );
 diff --git a/src/backend/worker/file_names.rs b/src/backend/worker/file_names.rs
 new file mode 100644
-index 00000000..0f1525ba
+index 0000000..0f1525b
 --- /dev/null
 +++ b/src/backend/worker/file_names.rs
 @@ -0,0 +1,257 @@
@@ -325,10 +324,10 @@ index 00000000..0f1525ba
 +    }
 +}
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 64cd38c7..f19e173e 100644
+index 1b60346..0d5adc6 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -12303,9 +12303,11 @@
+@@ -13447,14 +13447,39 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
  fn attachment_name(content: &Content, path: &Path) -> String {
      let name = match content {
          Content::Document { file_name, .. } if !file_name.trim().is_empty() => file_name.clone(),
@@ -341,7 +340,6 @@ index 64cd38c7..f19e173e 100644
              .unwrap_or_else(|| "attachment".to_owned()),
      };
      crate::safety::plain_file_name(&name).replace(['/', '\\'], "_")
-@@ -12312,5 +12314,28 @@
  }
  
 +/// Patched build: a cached file's name without the ` (id)` before its
@@ -370,7 +368,7 @@ index 64cd38c7..f19e173e 100644
  /// Whether a conversation has visible content. Used by tests.
  #[allow(dead_code)]
  pub fn has_messages(conversation: &Conversation) -> bool {
-@@ -12683,6 +12708,27 @@
+@@ -13885,6 +13910,27 @@ END:VCARD"
              "invoice_fdp.scr"
          );
          assert_eq!(attachment_name(&document("  "), cached), "abc123.pdf");

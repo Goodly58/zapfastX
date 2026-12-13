@@ -1,8 +1,8 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index 556a8958..f76889da 100644
+index b6b5030..1ce4cb9 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
-@@ -755,6 +755,16 @@
+@@ -1092,6 +1092,16 @@ impl Archive {
          Ok(())
      }
  
@@ -19,7 +19,7 @@ index 556a8958..f76889da 100644
      /// Whether the phone said this chat's history starts at what we hold.
      pub fn history_start(&self, id: &str) -> Result<bool> {
          Ok(self
-@@ -4378,6 +4388,26 @@
+@@ -5261,6 +5271,26 @@ pub(crate) mod tests {
          );
      }
  
@@ -47,10 +47,10 @@ index 556a8958..f76889da 100644
      fn group_info_is_kept() {
          let archive = Archive::in_memory().expect("opens");
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 4940567b..84695f03 100644
+index e367f5e..d517cac 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -49,6 +49,7 @@
+@@ -52,6 +52,7 @@ mod device_store;
  mod disappearing;
  mod download_folders;
  mod early_events;
@@ -58,7 +58,7 @@ index 4940567b..84695f03 100644
  // Patched build: names a file manager reads.
  mod file_names;
  use early_events::WaitingReaction;
-@@ -1131,6 +1132,8 @@
+@@ -1460,6 +1461,8 @@ pub async fn run(
      worker.backfill_group_status_mentions();
      worker.backfill_interactive();
      worker.adopt_broadcast_lists();
@@ -67,7 +67,7 @@ index 4940567b..84695f03 100644
      worker.relocate_media();
      discard_attachment_staging(&worker.dirs.media_cache_dir());
      discard_attachment_staging(&worker.dirs.sticker_cache_dir());
-@@ -6460,6 +6463,12 @@
+@@ -7166,6 +7169,12 @@ impl Worker {
                              chat.poll_updates.len(),
                              chat.diagnostics,
                          );
@@ -80,7 +80,7 @@ index 4940567b..84695f03 100644
                      }
                  }
                  let filed = self.apply_history(parsed, !on_demand);
-@@ -7269,6 +7278,8 @@
+@@ -8001,6 +8010,8 @@ impl Worker {
              }
              return false;
          };
@@ -89,9 +89,9 @@ index 4940567b..84695f03 100644
          self.older_serial += 1;
          let serial = self.older_serial;
          self.pending_older.insert(
-@@ -7284,6 +7295,11 @@
-         );
-         let commands = self.commands.clone();
+@@ -8018,6 +8029,11 @@ impl Worker {
+         let locale = self.locale;
+ 
          tokio::spawn(async move {
 +            let jid = lid.unwrap_or(jid);
 +            log::info!(
@@ -103,7 +103,7 @@ index 4940567b..84695f03 100644
                  // https://github.com/tulir/whatsmeow/commit/54650307d891f89ab346a57953d316106caee371
 diff --git a/src/backend/worker/history_ids.rs b/src/backend/worker/history_ids.rs
 new file mode 100644
-index 00000000..68de0732
+index 0000000..68de073
 --- /dev/null
 +++ b/src/backend/worker/history_ids.rs
 @@ -0,0 +1,82 @@
