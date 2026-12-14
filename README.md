@@ -1,6 +1,6 @@
 # ZapFastX
 
-[ZapFast](https://github.com/crmne/zapfast) for Windows, macOS and Linux with a few patches on top. This isn't a separate app: every new ZapFast release is picked up, patched and published here automatically, so you get all of upstream's updates.
+[ZapFast](https://github.com/crmne/zapfast) for Windows, macOS and Linux with a few patches on top. This isn't a separate app: every new ZapFast release is picked up, patched and published here automatically, so you get all of upstream's updates. Differences from upstream:
 
 <p align="center">
   <img src="docs/ticks.png" width="49%" alt="Read ticks turn blue even with read receipts off">
@@ -18,8 +18,6 @@
   <img src="docs/reminders.png" width="49%" alt="Right-click a message, Remind me, to get a notification about it later">
   <img src="docs/updates.png" width="49%" alt="Each upstream release is patched and offered as an update">
 </p>
-
-Differences from upstream:
 
 - **Read ticks always show**, even with your account's read receipts off.
 - **Deleted messages stay.** Messages others delete for everyone are kept and marked *deleted*, or folded to a line saying who deleted them, which opens with a click (Settings → Chats). With **Download files automatically** on, photos and voice notes download as they arrive, so deleted ones are kept too.
