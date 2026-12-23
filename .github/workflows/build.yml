@@ -119,13 +119,25 @@ jobs:
       # An optional patch that breaks the build is dropped and the build
       # retried, so a release never waits on a look. PowerShell, not bash:
       # Git Bash's perl cannot configure the vendored OpenSSL.
+      # The static runtime, as upstream's release has it, so the app runs on a
+      # PC without the Visual C++ Redistributable.
       - name: Build
+        env:
+          RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --locked --release --target $env:TARGET
           if ($LASTEXITCODE -ne 0) {
             & "$env:ProgramFiles\Git\bin\bash.exe" ../fork/scripts/drop-optional.sh
             if ($LASTEXITCODE -ne 0) { exit 1 }
             cargo build --locked --release --target $env:TARGET
+          }
+
+      # Upstream's own check, in releases that carry it (0.22.2 on).
+      - name: Check Windows runtime dependencies
+        shell: pwsh
+        run: |
+          if (Test-Path packaging\windows\check-runtime.ps1) {
+            .\packaging\windows\check-runtime.ps1 -Binary "target\$env:TARGET\release\zapfast.exe"
           }
 
       - name: Package

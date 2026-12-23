@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 2bd513e..a017d82 100644
+index f93d0731..40a9baa1 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -7404,8 +7404,10 @@ impl App {
+@@ -7546,8 +7546,10 @@ impl App {
      /// Updates typing state after composer changes.
      pub fn note_keystroke(&mut self) {
          self.last_keystroke = Some(Instant::now());
@@ -13,7 +13,7 @@ index 2bd513e..a017d82 100644
              && let Some(chat) = self.open_chat.clone()
          {
              self.composing = true;
-@@ -22675,6 +22677,26 @@ mod tests {
+@@ -23091,6 +23093,26 @@ mod tests {
          assert!(reported().is_empty());
      }
  
@@ -41,7 +41,7 @@ index 2bd513e..a017d82 100644
      fn presence_goes_offline_while_the_display_is_off() {
          let mut app = app();
 diff --git a/src/scheduled.rs b/src/scheduled.rs
-index 9dcab3d..7c8c41a 100644
+index 9dcab3db..7c8c41a3 100644
 --- a/src/scheduled.rs
 +++ b/src/scheduled.rs
 @@ -830,11 +830,16 @@ mod tests {
@@ -64,10 +64,10 @@ index 9dcab3d..7c8c41a 100644
          assert!(!files_dir(state.path(), 3).exists());
          sweep(state.path(), &[queued], later, true);
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index d90b223..3e518b5 100644
+index cbbc8a71..9756be1c 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -643,7 +643,10 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -664,7 +664,10 @@ fn sections(app: &App) -> Vec<Section> {
      // Patched build.
      privacy.toggle(
          translated(locale, "Ghost mode"),

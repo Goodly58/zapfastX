@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 962e3f3..860929a 100644
+index fd118c8f..9a295651 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -6991,7 +6991,7 @@ impl App {
+@@ -7133,7 +7133,7 @@ impl App {
              known.unread_mention = None;
          }
          // Clear local unread state regardless of receipt settings.
@@ -12,10 +12,10 @@ index 962e3f3..860929a 100644
              chat: chat.to_owned(),
              receipts: self.account().settings.send_read_receipts,
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d28594b..e733467 100644
+index d6c39956..88c8417c 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -26898,7 +26898,7 @@ mod receipt_tests {
+@@ -27967,7 +27967,7 @@ mod receipt_tests {
      }
  
      #[test]
@@ -24,7 +24,7 @@ index d28594b..e733467 100644
          const GROUP: &str = "120363000000000002@g.us";
          let (mut worker, _events, _inbox, _wa) = worker();
          let in_group = |id: &str, timestamp| Message {
-@@ -26906,17 +26906,22 @@ mod receipt_tests {
+@@ -27975,17 +27975,22 @@ mod receipt_tests {
              ..incoming(id, timestamp)
          };
          worker.store_message(in_group("a", 100), None, None);
@@ -50,7 +50,7 @@ index d28594b..e733467 100644
      }
  
 diff --git a/src/group_reads.rs b/src/group_reads.rs
-index 2ed3d65..f6a5e53 100644
+index 2ed3d651..f6a5e535 100644
 --- a/src/group_reads.rs
 +++ b/src/group_reads.rs
 @@ -1,13 +1,13 @@
@@ -72,7 +72,7 @@ index 2ed3d65..f6a5e53 100644
      SYNC.store(sync, Ordering::Relaxed);
  }
 diff --git a/src/settings.rs b/src/settings.rs
-index 4ba541c..06ab3e6 100644
+index d10259c1..49fbd818 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
 @@ -520,9 +520,10 @@ pub struct Settings {
@@ -89,7 +89,7 @@ index 4ba541c..06ab3e6 100644
      /// ZapFastX: cover messages deleted for everyone until hovered.
      pub cover_deleted: bool,
      /// ZapFastX: with read receipts off, a reply sends the read receipts for
-@@ -647,7 +648,7 @@ impl Default for Settings {
+@@ -764,7 +765,7 @@ impl Default for Settings {
              send_typing: true,
              auto_download: true,
              show_wallpaper: true,
@@ -98,7 +98,7 @@ index 4ba541c..06ab3e6 100644
              cover_deleted: false,
              receipts_on_reply: false,
              wallpaper_color: WallpaperColor::Theme,
-@@ -1128,6 +1129,17 @@ mod tests {
+@@ -1246,6 +1247,17 @@ mod tests {
          assert!(settings.group_sounds);
      }
  
@@ -117,10 +117,10 @@ index 4ba541c..06ab3e6 100644
      /// platform's; the choice is saved by name.
      #[test]
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index d3cb7f3..dcb13bf 100644
+index 13ec8fbb..4844b100 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -628,18 +628,18 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -649,18 +649,18 @@ fn sections(app: &App) -> Vec<Section> {
          |settings| &mut settings.send_read_receipts,
      );
      privacy.toggle(

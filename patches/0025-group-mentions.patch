@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 860929a..78d9425 100644
+index 9a295651..873fbe23 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -3424,6 +3424,15 @@ impl App {
+@@ -3463,6 +3463,15 @@ impl App {
  
      /// Resolves a mention name without replacing our own name with "You".
      pub fn mention_name(&self, id: &str) -> String {
@@ -18,7 +18,7 @@ index 860929a..78d9425 100644
          if id == crate::mentions::ALL_ID {
              return crate::mentions::ALL_USER.to_owned();
          }
-@@ -9250,7 +9259,18 @@ impl App {
+@@ -9414,7 +9423,18 @@ impl App {
                  }
              }
              Action::OpenUrl(url) => {
@@ -39,10 +39,10 @@ index 860929a..78d9425 100644
                          self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
                      } else {
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index e733467..042703a 100644
+index 88c8417c..05d7a724 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1439,6 +1439,7 @@ pub async fn run(
+@@ -1499,6 +1499,7 @@ pub async fn run(
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
@@ -50,7 +50,7 @@ index e733467..042703a 100644
      crate::kept_edits::load(&worker.archive);
      crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
      crate::reminders::load(&worker.archive, &worker.dirs.id);
-@@ -5930,6 +5931,9 @@ impl Worker {
+@@ -6083,6 +6084,9 @@ impl Worker {
  
      /// Returns raw mention tokens and canonical ids.
      fn mentions_of(&self, raw: &[String]) -> Vec<MentionRef> {
@@ -60,7 +60,7 @@ index e733467..042703a 100644
          raw.iter()
              .filter_map(|jid| {
                  if jid == crate::mentions::ALL_ID {
-@@ -11691,6 +11695,8 @@ impl Worker {
+@@ -11970,6 +11974,8 @@ impl Worker {
      /// Refreshes stored quote ids and names with current mappings.
      fn polish(&self, message: &mut Message) {
          self.polish_poll(message);
@@ -69,7 +69,7 @@ index e733467..042703a 100644
          if let Some(quoted) = message.quoted.as_mut() {
              // Patched build: a reply to a whole album shows and opens the
              // album's first picture (`Archive::quote_album`).
-@@ -14781,6 +14787,8 @@ fn recorded_mention_ids(base: &wa::Message) -> Vec<String> {
+@@ -15262,6 +15268,8 @@ fn recorded_mention_ids(base: &wa::Message) -> Vec<String> {
      if crate::mentions::flagged(context_of(base).and_then(|context| context.non_jid_mentions)) {
          crate::mentions::push_everyone_id(&mut ids);
      }
@@ -80,7 +80,7 @@ index e733467..042703a 100644
  
 diff --git a/src/group_mentions.rs b/src/group_mentions.rs
 new file mode 100644
-index 0000000..6b41bb8
+index 00000000..6b41bb84
 --- /dev/null
 +++ b/src/group_mentions.rs
 @@ -0,0 +1,257 @@
@@ -342,7 +342,7 @@ index 0000000..6b41bb8
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 3e54e89..b78deba 100644
+index 3e54e89f..b78deba6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -29,6 +29,7 @@ pub mod diagnostics;
@@ -354,10 +354,10 @@ index 3e54e89..b78deba 100644
  pub mod i18n;
  pub mod image_cache;
 diff --git a/src/markup.rs b/src/markup.rs
-index 0f2d0d1..3650fc8 100644
+index 55415300..3c180655 100644
 --- a/src/markup.rs
 +++ b/src/markup.rs
-@@ -796,9 +796,13 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
+@@ -815,9 +815,13 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
                  && let Some((end, mention)) = mention_at(text, i, mentions)
              {
                  push_plain(&mut out, &span, &text[plain_start..i]);
@@ -371,7 +371,7 @@ index 0f2d0d1..3650fc8 100644
                      quote: span.quote,
                      ..Default::default()
                  });
-@@ -915,7 +919,12 @@ fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usi
+@@ -934,7 +938,12 @@ fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usi
          return None;
      }
      let mention = mentions.iter().find(|mention| mention.user == digits)?;
@@ -385,7 +385,7 @@ index 0f2d0d1..3650fc8 100644
  }
  
  /// What [`link_and_mention`] has read of the text so far. Its candidates
-@@ -1858,6 +1867,32 @@ mod tests {
+@@ -1877,6 +1886,32 @@ mod tests {
          assert!(links("abc00000000000").is_empty());
      }
  

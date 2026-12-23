@@ -1,5 +1,5 @@
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
-index 8b40980..fc38846 100644
+index 8b409807..fc38846d 100644
 --- a/src/kept_revokes.rs
 +++ b/src/kept_revokes.rs
 @@ -103,26 +103,52 @@ pub fn set_cover(on: bool) {
@@ -120,10 +120,10 @@ index 8b40980..fc38846 100644
 +    }
 +}
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index da62bbb..e645fd4 100644
+index dce6c232..5f3b8fbd 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -5547,6 +5547,15 @@ fn bubble(
+@@ -5579,6 +5579,15 @@ fn bubble(
      if let Content::DisappearingTimer { seconds } = &message.content {
          return Some(timer_notice(ui, view, message, *seconds));
      }
@@ -139,7 +139,7 @@ index da62bbb..e645fd4 100644
      let RunPlace {
          show_sender,
          show_avatar,
-@@ -5727,14 +5736,18 @@ fn bubble(
+@@ -5759,14 +5768,18 @@ fn bubble(
          if view.screen_privacy.hides(what, response.hovered()) {
              widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 10.0);
          }
@@ -166,7 +166,7 @@ index da62bbb..e645fd4 100644
          }
      }
      response
-@@ -7471,10 +7484,22 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+@@ -7507,10 +7520,22 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
          .x
  }
  
@@ -190,7 +190,7 @@ index da62bbb..e645fd4 100644
      match (deleted, message.edited) {
          (true, true) => Some("deleted · edited"),
          (true, false) => Some("deleted"),
-@@ -9901,6 +9926,9 @@ fn content(
+@@ -9937,6 +9962,9 @@ fn content(
              call_entry(ui, &palette, &entry, view.locale, tint, width, reserve)
          }
          Content::Revoked => {
@@ -200,7 +200,7 @@ index da62bbb..e645fd4 100644
              mirrored_row(
                  ui,
                  own,
-@@ -9908,12 +9936,27 @@ fn content(
+@@ -9944,12 +9972,27 @@ fn content(
                      theme::icon(ui, Icon::Ban, 14.0, palette.dim);
                  },
                  |ui| {
@@ -235,10 +235,10 @@ index da62bbb..e645fd4 100644
              );
              None
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 3709d5d..d3cb7f3 100644
+index 7f308060..13ec8fbb 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -466,7 +466,7 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -467,7 +467,7 @@ fn sections(app: &App) -> Vec<Section> {
          translated(locale, "Cover deleted messages"),
          translated(
              locale,

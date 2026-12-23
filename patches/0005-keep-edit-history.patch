@@ -1,8 +1,8 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 9179a26..ee1a47c 100644
+index ffb3cfa1..db605c31 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1431,6 +1431,7 @@ pub async fn run(
+@@ -1491,6 +1491,7 @@ pub async fn run(
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
@@ -10,10 +10,10 @@ index 9179a26..ee1a47c 100644
      worker.backfill();
      worker.backfill_wrapped_stickers();
      worker.backfill_extended_polls();
-@@ -6041,6 +6042,12 @@ impl Worker {
-                         let existing = self.archive.message(&chat, &target).ok().flatten();
-                         if let Some(existing) = &existing {
-                             content.keep_local_paths(&existing.content);
+@@ -6203,6 +6204,12 @@ impl Worker {
+                                 content.keep_local_paths(&existing.content);
+                                 content.keep_attachment_details(&existing.content);
+                             }
 +                            // Patched build: keep what it said before.
 +                            crate::kept_edits::remember(
 +                                &self.archive,
@@ -25,7 +25,7 @@ index 9179a26..ee1a47c 100644
                              .archive
 diff --git a/src/kept_edits.rs b/src/kept_edits.rs
 new file mode 100644
-index 0000000..2b6376a
+index 00000000..2b6376a9
 --- /dev/null
 +++ b/src/kept_edits.rs
 @@ -0,0 +1,86 @@
@@ -116,7 +116,7 @@ index 0000000..2b6376a
 +        .cloned()
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index f9baef0..8a8ff7c 100644
+index f9baef0d..8a8ff7c6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -33,6 +33,7 @@ pub mod i18n;
@@ -128,10 +128,10 @@ index f9baef0..8a8ff7c 100644
  pub mod lottie;
  #[cfg(target_os = "macos")]
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 2834971..c06653c 100644
+index 78925800..22486041 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -7249,6 +7249,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
+@@ -7285,6 +7285,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
      }
  }
  
@@ -157,7 +157,7 @@ index 2834971..c06653c 100644
  /// Width of the message footer, including the room its marks take.
  fn footer_width(
      ui: &egui::Ui,
-@@ -7597,11 +7616,23 @@ fn footer(
+@@ -7633,11 +7652,23 @@ fn footer(
      }
      if let Some(edited) = edited {
          x -= edited.size().x + 4.0;

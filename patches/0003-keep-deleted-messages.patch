@@ -1,8 +1,8 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 6c67697..9179a26 100644
+index d0636b9a..ffb3cfa1 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1430,6 +1430,7 @@ pub async fn run(
+@@ -1490,6 +1490,7 @@ pub async fn run(
          forward_queue: None,
      };
      worker.load_state();
@@ -10,7 +10,7 @@ index 6c67697..9179a26 100644
      worker.backfill();
      worker.backfill_wrapped_stickers();
      worker.backfill_extended_polls();
-@@ -6010,6 +6011,13 @@ impl Worker {
+@@ -6163,6 +6164,13 @@ impl Worker {
              match protocol.r#type {
                  Some(Type::REVOKE) => {
                      let old = self.archive.message(&chat, &target).ok().flatten();
@@ -24,7 +24,7 @@ index 6c67697..9179a26 100644
                      // A late answer to an edit sent from here must not
                      // replace what the phone did since.
                      self.edits.remove(&(chat.clone(), target.clone()));
-@@ -7544,6 +7552,12 @@ impl Worker {
+@@ -7778,6 +7786,12 @@ impl Worker {
                  );
              }
              for revoked in chat.revoked {
@@ -39,7 +39,7 @@ index 6c67697..9179a26 100644
                      .message(&id, &revoked)
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
 new file mode 100644
-index 0000000..9be23bf
+index 00000000..9be23bf7
 --- /dev/null
 +++ b/src/kept_revokes.rs
 @@ -0,0 +1,68 @@
@@ -112,7 +112,7 @@ index 0000000..9be23bf
 +        .contains(&line(chat, id))
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 5387a4a..f9baef0 100644
+index 5387a4ab..f9baef0d 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -33,6 +33,7 @@ pub mod i18n;
@@ -124,10 +124,10 @@ index 5387a4a..f9baef0 100644
  #[cfg(target_os = "macos")]
  pub mod macos;
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index aca0bc1..c5df18f 100644
+index e6050b3f..680411aa 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -7136,6 +7136,18 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+@@ -7172,6 +7172,18 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
          .x
  }
  
@@ -146,7 +146,7 @@ index aca0bc1..c5df18f 100644
  /// Width of the message footer, including the room its marks take.
  fn footer_width(
      ui: &egui::Ui,
-@@ -7146,10 +7158,10 @@ fn footer_width(
+@@ -7182,10 +7194,10 @@ fn footer_width(
  ) -> f32 {
      let font = theme::regular(11.0);
      let time = clock_width(ui, message);
@@ -159,7 +159,7 @@ index aca0bc1..c5df18f 100644
                  font,
                  Color32::WHITE,
              )
-@@ -7409,11 +7421,17 @@ fn footer(
+@@ -7445,11 +7457,17 @@ fn footer(
          font.clone(),
          palette.secondary,
      );

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 048888a..59a7a84 100644
+index 734b8d5e..4897f430 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -11601,8 +11601,11 @@ impl App {
+@@ -11868,8 +11868,11 @@ impl App {
      /// Tells the backend whether the person is looking at the app, so the
      /// phone keeps its notifications while they are not.
      fn report_presence(&mut self) {
@@ -17,31 +17,31 @@ index 048888a..59a7a84 100644
          for (index, account) in self.accounts.iter_mut().enumerate() {
              let online = looking && index == active;
 diff --git a/src/settings.rs b/src/settings.rs
-index e95e185..a23e543 100644
+index 1483cd67..c3d3959f 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -612,6 +612,8 @@ pub struct Settings {
-     pub window_maximized: bool,
+@@ -615,6 +615,8 @@ pub struct Settings {
+     pub devices: DevicePreferences,
      /// Local screen privacy. Off by default.
      pub screen_privacy: ScreenPrivacy,
 +    /// Patched build: never tell WhatsApp this window is online.
 +    pub ghost_mode: bool,
  }
  
- impl Default for Settings {
-@@ -670,6 +672,7 @@ impl Default for Settings {
-             window_y: None,
+ /// The devices picked in Settings, each by the system's own id for it
+@@ -788,6 +790,7 @@ impl Default for Settings {
              window_maximized: false,
+             devices: DevicePreferences::default(),
              screen_privacy: ScreenPrivacy::default(),
 +            ghost_mode: false,
          }
      }
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 55173f3..e5292fe 100644
+index cfa43e19..01d4f303 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -624,6 +624,12 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -645,6 +645,12 @@ fn sections(app: &App) -> Vec<Section> {
          "",
          |settings| &mut settings.send_typing,
      );

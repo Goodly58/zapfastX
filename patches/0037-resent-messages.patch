@@ -1,5 +1,5 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 6ee215b..951647b 100644
+index 26f70f0f..a40ee7ac 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -70,6 +70,8 @@ mod poll_history;
@@ -11,7 +11,7 @@ index 6ee215b..951647b 100644
  mod star_recovery;
  mod statuses;
  mod sticker_pace;
-@@ -1422,6 +1424,8 @@ pub async fn run(
+@@ -1523,6 +1525,8 @@ pub async fn run(
          arrivals: Default::default(),
          catch_up: None,
          quote_recovery: Default::default(),
@@ -20,7 +20,7 @@ index 6ee215b..951647b 100644
          forward_queue: None,
      };
      worker.load_state();
-@@ -1795,6 +1799,8 @@ struct UiEvents {
+@@ -1919,6 +1923,8 @@ struct UiEvents {
      sender: mpsc::UnboundedSender<RuntimeEvent>,
      /// Patched build: where incoming messages are kept until filed.
      arrivals: Option<Arc<crate::archive::arrivals::Arrivals>>,
@@ -29,7 +29,7 @@ index 6ee215b..951647b 100644
      generation: u64,
      /// The account session this connection belongs to: its events reach the
      /// worker only while that session is still the worker's.
-@@ -1803,6 +1809,12 @@ struct UiEvents {
+@@ -1927,6 +1933,12 @@ struct UiEvents {
  
  impl wa_events::EventHandler for UiEvents {
      fn handle_event(&self, event: Arc<wa_events::Event>) {
@@ -42,7 +42,7 @@ index 6ee215b..951647b 100644
          // Patched build: kept before the queue holds it.
          if let Some(store) = &self.arrivals {
              arrivals::keep(store, &event);
-@@ -1965,6 +1977,11 @@ struct Worker {
+@@ -2089,6 +2101,11 @@ struct Worker {
      catch_up: Option<catch_up::CatchUp>,
      /// Patched build: asks the phone for quoted messages never filed.
      quote_recovery: quote_recovery::State,
@@ -54,7 +54,7 @@ index 6ee215b..951647b 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -3896,6 +3913,7 @@ impl Worker {
+@@ -4043,6 +4060,7 @@ impl Worker {
              .with_event_handler(UiEvents {
                  sender,
                  arrivals: self.arrivals.store(),
@@ -62,19 +62,16 @@ index 6ee215b..951647b 100644
                  generation: self.privacy_generation,
                  session: self.account_session,
              })
-@@ -3904,7 +3922,10 @@ impl Worker {
-         match bot {
-             Ok(bot) => {
-                 let handle = bot.spawn();
--                self.client = Some(handle.client());
-+                let client = handle.client();
+@@ -4059,6 +4077,8 @@ impl Worker {
+                 } else {
+                     self.unlinked()
+                 };
 +                // Patched build: see `resends`.
 +                self.raw_nodes = Some(client.acquire_raw_node_forwarding());
-+                self.client = Some(client);
+                 self.client = Some(client);
                  self.handle = Some(handle);
-                 self.set_status(LinkStatus::Connecting);
-             }
-@@ -5076,6 +5097,12 @@ impl Worker {
+                 self.set_status(status);
+@@ -5254,6 +5274,12 @@ impl Worker {
                      if self.quote_answer(&inbound.message, &inbound.info) {
                          continue;
                      }
@@ -87,7 +84,7 @@ index 6ee215b..951647b 100644
                      self.ingest(&inbound.message, &inbound.info);
                  }
                  // Patched build: see `catch_up`.
-@@ -6912,6 +6939,15 @@ impl Worker {
+@@ -7184,6 +7210,15 @@ impl Worker {
              message.content.keep_local_paths(&existing.content);
              keep_live_location_notice(&mut message.content, existing);
          }
@@ -103,7 +100,7 @@ index 6ee215b..951647b 100644
          // A message of ours about to be sent is stored with a note of its
          // send, so one cut off can be offered again.
          let sending = message.from_me && message.status == Delivery::Pending;
-@@ -23249,6 +23285,8 @@ mod receipt_tests {
+@@ -24272,6 +24307,8 @@ mod receipt_tests {
              arrivals: Default::default(),
              catch_up: None,
              quote_recovery: Default::default(),
@@ -112,7 +109,7 @@ index 6ee215b..951647b 100644
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-@@ -29352,6 +29390,7 @@ mod chat_removal_tests {
+@@ -30694,6 +30731,7 @@ mod chat_removal_tests {
          let old = UiEvents {
              sender: sender.clone(),
              arrivals: None,
@@ -120,7 +117,7 @@ index 6ee215b..951647b 100644
              generation: 0,
              session: worker.account_session,
          };
-@@ -29385,6 +29424,7 @@ mod chat_removal_tests {
+@@ -30727,6 +30765,7 @@ mod chat_removal_tests {
          let current = UiEvents {
              sender,
              arrivals: None,
@@ -129,7 +126,7 @@ index 6ee215b..951647b 100644
              session: worker.account_session,
          };
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
-index 58f2592..5f11e62 100644
+index 58f25920..5f11e62e 100644
 --- a/src/backend/worker/arrivals.rs
 +++ b/src/backend/worker/arrivals.rs
 @@ -258,6 +258,22 @@ impl Worker {
@@ -185,7 +182,7 @@ index 58f2592..5f11e62 100644
      async fn a_held_message_is_kept_before_it_is_confirmed() {
          let store = Arc::new(Arrivals::in_memory());
 diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
-index b96593c..5d1c980 100644
+index b96593cb..5d1c980b 100644
 --- a/src/backend/worker/quote_recovery.rs
 +++ b/src/backend/worker/quote_recovery.rs
 @@ -19,12 +19,14 @@ use std::collections::{HashMap, HashSet, VecDeque};
@@ -608,7 +605,7 @@ index b96593c..5d1c980 100644
  }
 diff --git a/src/backend/worker/resends.rs b/src/backend/worker/resends.rs
 new file mode 100644
-index 0000000..d313ffe
+index 00000000..d313ffe3
 --- /dev/null
 +++ b/src/backend/worker/resends.rs
 @@ -0,0 +1,165 @@

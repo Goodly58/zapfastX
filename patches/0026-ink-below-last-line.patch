@@ -1,8 +1,8 @@
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index e645fd4..1b60346 100644
+index 5f3b8fbd..fd94acde 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -11078,6 +11078,10 @@ fn rich_body(
+@@ -11114,6 +11114,10 @@ fn rich_body(
          Some(reserve) => vec2(size.x.max(last_row + 8.0 + reserve), size.y),
          None => size,
      };

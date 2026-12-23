@@ -1,5 +1,5 @@
 diff --git a/src/lottie.rs b/src/lottie.rs
-index df5cafa..e9c30e2 100644
+index df5cafaf..e9c30e29 100644
 --- a/src/lottie.rs
 +++ b/src/lottie.rs
 @@ -52,6 +52,27 @@ fn animation_json(path: &Path) -> Option<String> {

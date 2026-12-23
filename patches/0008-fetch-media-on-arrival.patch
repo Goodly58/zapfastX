@@ -1,8 +1,8 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index ea23c74..8d479e5 100644
+index ab158b8b..30dcad92 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -6808,6 +6808,11 @@ impl Worker {
+@@ -7037,6 +7037,11 @@ impl Worker {
              log::warn!("could not store a message: {error}");
              return;
          }
@@ -15,7 +15,7 @@ index ea23c74..8d479e5 100644
          if message.from_me && message.status == Delivery::Pending {
              self.awaiting_ack.insert(
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
-index 9be23bf..c37a9ae 100644
+index 9be23bf7..c37a9aec 100644
 --- a/src/kept_revokes.rs
 +++ b/src/kept_revokes.rs
 @@ -59,6 +59,21 @@ pub fn remember(archive: &Archive, chat: &str, id: &str) {

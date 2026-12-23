@@ -1,5 +1,5 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index b6b5030..1ce4cb9 100644
+index b6b50303..1ce4cb91 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -1092,6 +1092,16 @@ impl Archive {
@@ -47,7 +47,7 @@ index b6b5030..1ce4cb9 100644
      fn group_info_is_kept() {
          let archive = Archive::in_memory().expect("opens");
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index e367f5e..d517cac 100644
+index b2d33ae1..c5eaee1e 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -52,6 +52,7 @@ mod device_store;
@@ -58,7 +58,7 @@ index e367f5e..d517cac 100644
  // Patched build: names a file manager reads.
  mod file_names;
  use early_events::WaitingReaction;
-@@ -1460,6 +1461,8 @@ pub async fn run(
+@@ -1520,6 +1521,8 @@ pub async fn run(
      worker.backfill_group_status_mentions();
      worker.backfill_interactive();
      worker.adopt_broadcast_lists();
@@ -67,7 +67,7 @@ index e367f5e..d517cac 100644
      worker.relocate_media();
      discard_attachment_staging(&worker.dirs.media_cache_dir());
      discard_attachment_staging(&worker.dirs.sticker_cache_dir());
-@@ -7166,6 +7169,12 @@ impl Worker {
+@@ -7395,6 +7398,12 @@ impl Worker {
                              chat.poll_updates.len(),
                              chat.diagnostics,
                          );
@@ -80,7 +80,7 @@ index e367f5e..d517cac 100644
                      }
                  }
                  let filed = self.apply_history(parsed, !on_demand);
-@@ -8001,6 +8010,8 @@ impl Worker {
+@@ -8249,6 +8258,8 @@ impl Worker {
              }
              return false;
          };
@@ -89,7 +89,7 @@ index e367f5e..d517cac 100644
          self.older_serial += 1;
          let serial = self.older_serial;
          self.pending_older.insert(
-@@ -8018,6 +8029,11 @@ impl Worker {
+@@ -8266,6 +8277,11 @@ impl Worker {
          let locale = self.locale;
  
          tokio::spawn(async move {
@@ -103,7 +103,7 @@ index e367f5e..d517cac 100644
                  // https://github.com/tulir/whatsmeow/commit/54650307d891f89ab346a57953d316106caee371
 diff --git a/src/backend/worker/history_ids.rs b/src/backend/worker/history_ids.rs
 new file mode 100644
-index 0000000..68de073
+index 00000000..68de0732
 --- /dev/null
 +++ b/src/backend/worker/history_ids.rs
 @@ -0,0 +1,82 @@

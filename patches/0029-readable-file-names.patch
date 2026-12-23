@@ -1,5 +1,5 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 042703a..ebb4ec4 100644
+index 05d7a724..b2cba2b4 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -52,6 +52,8 @@ mod device_store;
@@ -11,7 +11,7 @@ index 042703a..ebb4ec4 100644
  use early_events::WaitingReaction;
  mod favorite_chats;
  mod group_admin;
-@@ -11959,6 +11961,11 @@ impl Worker {
+@@ -12258,6 +12260,11 @@ impl Worker {
          };
          let dir = self.download_dir(&chat);
          let cache = self.dirs.media_cache_dir();
@@ -23,28 +23,39 @@ index 042703a..ebb4ec4 100644
          // In the reader's own folder a document keeps the name it was sent
          // with (#363); the cache keeps names unique by message.
          let own_folder = dir != self.dirs.media_cache_dir();
-@@ -11977,15 +11984,16 @@ impl Worker {
+@@ -12276,24 +12283,19 @@ impl Worker {
              )
          });
          tokio::spawn(async move {
--            let cache_id = card.map_or_else(|| id.clone(), |index| format!("{id}-card-{index}"));
--            let cache_path = media_path(&cache, &chat, &cache_id, &mime, file_name.as_deref());
-+            let readable = |dir: &Path| {
-+                file_names::path(dir, kind, sent, &id, card, &mime, file_name.as_deref())
-+            };
++            // The digest upstream names cached files by, so no sender can pick
++            // an id that names another message's file.
+             let slot = card.map(|index| format!("card-{index}"));
+-            let unnamed = |dir: &Path| {
+-                slot_media_path(
+-                    dir,
+-                    &chat,
+-                    &id,
+-                    slot.as_deref(),
+-                    &mime,
+-                    file_name.as_deref(),
+-                )
+-            };
+-            let cache_path = unnamed(&cache);
++            let key = self::media_key(&chat, &id, slot.as_deref());
++            let readable =
++                |dir: &Path| file_names::path(dir, kind, sent, &key, &mime, file_name.as_deref());
 +            let cache_path = readable(&cache);
              let named = file_name
                  .as_deref()
                  .filter(|_| own_folder)
                  .and_then(|name| named_media_path(&dir, &mime, name));
              let keep_others = named.is_some();
--            let path = named
--                .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
+-            let path = named.unwrap_or_else(|| unnamed(&dir));
 +            let path = named.unwrap_or_else(|| readable(&dir));
              let result = with_attachment_deadline(deadline, async {
                  match fetch_attachment(
                      &client,
-@@ -16333,10 +16341,13 @@ pub(super) async fn file_outbound(
+@@ -16836,10 +16838,12 @@ pub(super) async fn file_outbound(
          };
          None
      } else {
@@ -53,41 +64,42 @@ index 042703a..ebb4ec4 100644
 +        let path = file_names::path(
              dir,
 -            chat,
+-            &id,
 +            file_names::kind(&content),
 +            crate::util::now(),
-             &id,
-+            None,
++            &media_key(chat, &id, None),
              &prepared.mime,
              prepared.file_name.as_deref(),
          );
 diff --git a/src/backend/worker/file_names.rs b/src/backend/worker/file_names.rs
 new file mode 100644
-index 0000000..0f1525b
+index 00000000..d6ef1eae
 --- /dev/null
 +++ b/src/backend/worker/file_names.rs
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,256 @@
 +//! Patched build: names for downloaded and sent attachments that a file
-+//! manager reads. Upstream names a file after its chat and message ids
-+//! (`971500000000_s_whatsapp_net-3EB0C8F2A1B4D5E6.jpg`) and turns every
-+//! character outside ASCII letters and digits into `_`, so an Arabic document
-+//! name became a row of underscores. Here a document keeps its own name and
-+//! anything else says what it is and when it was sent:
++//! manager reads. Upstream names a file after a digest and its chat and
++//! message ids (`9f86d081884c7d65-971500000000_s_whatsapp_net-3EB0C8.jpg`) and
++//! turns every character outside ASCII letters and digits into `_`, so an
++//! Arabic document name became a row of underscores. Here a document keeps its
++//! own name and anything else says what it is and when it was sent:
 +//!
-+//! - `Photo 2026-11-30 19.26.12 (B4D5E6F7).jpg`
-+//! - `تقرير الفصل (B4D5E6F7).pdf`
++//! - `Photo 2026-11-30 19.26.12 (9f86d081884c7d65).jpg`
++//! - `تقرير الفصل (9f86d081884c7d65).pdf`
 +//!
-+//! The bracket holds the end of the message's id. It keeps two messages'
-+//! files apart, as the ids did: a download replaces a file of its name, and
-+//! a file that went missing is looked for in the cache by its name. Files
-+//! filed before keep the names they have.
++//! The bracket holds upstream's digest of the chat, the message and the part
++//! (`media_key`), whole. It keeps two messages' files apart: a download
++//! replaces a file of its name, and a file that went missing is looked for in
++//! the cache by its name. The id alone would not do, since the sender chooses
++//! it. The digest always stands right before the extension, which holds no dot
++//! or bracket, so nothing in a document's own name can pass for it. Files filed
++//! before keep the names they have.
 +
 +use std::path::{Path, PathBuf};
 +
 +use crate::model::Content;
 +
-+/// How many characters of the message's id the name carries.
-+const TAG: usize = 8;
-+/// The most UTF-8 bytes of a document's own name kept: with the tag, the
++/// The most UTF-8 bytes of a document's own name kept: with the key, the
 +/// extension and a download's staging affixes, a name stays well under the
 +/// 255 bytes Linux allows and the 255 UTF-16 units Windows does.
 +const MOST_BYTES: usize = 150;
@@ -111,15 +123,14 @@ index 0000000..0f1525b
 +    }
 +}
 +
-+/// Where the attachment of message `id` (its card's picture, for `card`)
-+/// is kept in `dir`: its own name for a document, else `kind` and the local
-+/// time `sent`, in seconds, then the end of the id.
++/// Where the attachment with this `media_key` is kept in `dir`: its own name
++/// for a document, else `kind` and the local time `sent`, in seconds, then
++/// the key.
 +pub(super) fn path(
 +    dir: &Path,
 +    kind: &str,
 +    sent: i64,
-+    id: &str,
-+    card: Option<usize>,
++    key: &str,
 +    mime: &str,
 +    file_name: Option<&str>,
 +) -> PathBuf {
@@ -128,13 +139,9 @@ index 0000000..0f1525b
 +        .and_then(own_stem)
 +        .or_else(|| local_time(sent).map(|time| format!("{kind} {time}")))
 +        .unwrap_or_else(|| kind.to_owned());
-+    let mut tag = tag(id);
-+    if let Some(card) = card {
-+        tag.push_str(&format!("-{card}"));
-+    }
 +    // The stem may hold dots; the extension was validated on its own, so the
 +    // last dot is the only one that matters, and no part names a folder.
-+    dir.join(format!("{stem} ({tag}).{extension}"))
++    dir.join(format!("{stem} ({key}).{extension}"))
 +}
 +
 +/// A document's own name without its extension, safe on every platform's
@@ -181,20 +188,6 @@ index 0000000..0f1525b
 +    })
 +}
 +
-+/// The last letters and digits of a message's id, which tell its files
-+/// apart: random in WhatsApp's ids, where the first ones are often shared.
-+fn tag(id: &str) -> String {
-+    let characters: Vec<char> = id.chars().filter(char::is_ascii_alphanumeric).collect();
-+    let tag: String = characters[characters.len().saturating_sub(TAG)..]
-+        .iter()
-+        .collect();
-+    if tag.is_empty() {
-+        "file".to_owned()
-+    } else {
-+        tag
-+    }
-+}
-+
 +/// `2026-11-30 19.26.12` in this computer's time zone. Dots, not colons,
 +/// which Windows refuses in a name.
 +fn local_time(seconds: i64) -> Option<String> {
@@ -231,14 +224,13 @@ index 0000000..0f1525b
 +            &dir(),
 +            "Photo",
 +            sent,
-+            "3EB0C8F2A1B4D5E6F7A8",
-+            None,
++            "9f86d081884c7d65",
 +            "image/jpeg",
 +            None,
 +        );
 +        let name = name(&path);
 +        let time = local_time(sent).unwrap();
-+        assert_eq!(name, format!("Photo {time} (D5E6F7A8).jpg"));
++        assert_eq!(name, format!("Photo {time} (9f86d081884c7d65).jpg"));
 +        assert!(!name.contains(':'), "Windows refuses colons: {name}");
 +    }
 +
@@ -248,18 +240,43 @@ index 0000000..0f1525b
 +            &dir(),
 +            "Document",
 +            0,
-+            "A1B2C3D4E5F6A7B8C9D0",
-+            None,
++            "9f86d081884c7d65",
 +            "application/pdf",
 +            Some("تقرير الفصل.pdf"),
 +        );
-+        assert_eq!(name(&path), "تقرير الفصل (A7B8C9D0).pdf");
++        assert_eq!(name(&path), "تقرير الفصل (9f86d081884c7d65).pdf");
 +    }
 +
++    /// Upstream's #1476, for these names: the sender chooses the message's id
++    /// and the document's name, and neither names another message's file.
 +    #[test]
-+    fn a_card_picture_is_told_from_its_message() {
-+        let path = path(&dir(), "Photo", 0, "ABCDEFGH12", Some(2), "image/png", None);
-+        assert!(name(&path).ends_with("(CDEFGH12-2).png"), "{path:?}");
++    fn a_sender_cannot_name_another_messages_file() {
++        use super::super::media_key;
++        let (group, peer) = ("120363000000000000@g.us", "1@s.whatsapp.net");
++        let pdf = |key: &str, file_name: &str| {
++            path(
++                &dir(),
++                "Document",
++                0,
++                key,
++                "application/pdf",
++                Some(file_name),
++            )
++        };
++        let theirs = media_key(group, "3EB0C8F2A1B4D5E6F7A8", None);
++        let kept = pdf(&theirs, "report.pdf");
++        // The same id in another chat, an id with the same ending, and a
++        // card's picture of the same message.
++        for key in [
++            media_key(peer, "3EB0C8F2A1B4D5E6F7A8", None),
++            media_key(group, "AAAAC8F2A1B4D5E6F7A8", None),
++            media_key(group, "3EB0C8F2A1B4D5E6F7A8", Some("card-0")),
++        ] {
++            assert_ne!(pdf(&key, "report.pdf"), kept);
++            // A name that spells out the other file's whole name.
++            assert_ne!(pdf(&key, &format!("report ({theirs}).pdf")), kept);
++        }
++        assert_eq!(pdf(&theirs, "report.pdf"), kept);
 +    }
 +
 +    #[test]
@@ -270,7 +287,6 @@ index 0000000..0f1525b
 +                "Document",
 +                0,
 +                "ID000001",
-+                None,
 +                "application/pdf",
 +                Some(file_name),
 +            ))
@@ -316,23 +332,17 @@ index 0000000..0f1525b
 +            "Video message"
 +        );
 +    }
-+
-+    #[test]
-+    fn a_short_id_is_kept_whole() {
-+        assert_eq!(tag("ABC"), "ABC");
-+        assert_eq!(tag("--"), "file");
-+    }
 +}
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 1b60346..0d5adc6 100644
+index fd94acde..52ac356e 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -13447,14 +13447,39 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
+@@ -13487,14 +13487,40 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
  fn attachment_name(content: &Content, path: &Path) -> String {
      let name = match content {
          Content::Document { file_name, .. } if !file_name.trim().is_empty() => file_name.clone(),
-+        // Patched build: without the end of the message's id that keeps
-+        // ZapFast's own copies apart.
++        // Patched build: without the digest that keeps ZapFast's own copies
++        // apart.
          _ => path
              .file_name()
 -            .map(|name| name.to_string_lossy().into_owned())
@@ -342,10 +352,11 @@ index 1b60346..0d5adc6 100644
      crate::safety::plain_file_name(&name).replace(['/', '\\'], "_")
  }
  
-+/// Patched build: a cached file's name without the ` (id)` before its
++/// Patched build: a cached file's name without the ` (digest)` before its
 +/// extension that `backend::worker::file_names` gives it, so
-+/// `Photo 2026-11-30 19.26.12 (D5E6F7A8).jpg` saves as
-+/// `Photo 2026-11-30 19.26.12.jpg`. Other names stay as they are.
++/// `Photo 2026-11-30 19.26.12 (9f86d081884c7d65).jpg` saves as
++/// `Photo 2026-11-30 19.26.12.jpg`. Files cached before ZapFast 0.22.2 hold
++/// the end of the message's id there instead. Other names stay as they are.
 +fn untagged(name: &str) -> String {
 +    let (stem, extension) = name
 +        .rfind('.')
@@ -357,7 +368,7 @@ index 1b60346..0d5adc6 100644
 +        return name.to_owned();
 +    };
 +    let is_tag = !tag.is_empty()
-+        && tag.len() <= 12
++        && tag.len() <= 16
 +        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
 +    if !is_tag || rest.trim().is_empty() {
 +        return name.to_owned();
@@ -368,7 +379,7 @@ index 1b60346..0d5adc6 100644
  /// Whether a conversation has visible content. Used by tests.
  #[allow(dead_code)]
  pub fn has_messages(conversation: &Conversation) -> bool {
-@@ -13885,6 +13910,27 @@ END:VCARD"
+@@ -13925,6 +13951,29 @@ END:VCARD"
              "invoice_fdp.scr"
          );
          assert_eq!(attachment_name(&document("  "), cached), "abc123.pdf");
@@ -378,13 +389,15 @@ index 1b60346..0d5adc6 100644
 +            media: media(None, None),
 +            motion: None,
 +        };
-+        assert_eq!(
-+            attachment_name(
-+                &photo,
-+                Path::new("/cache/media/Photo 2026-11-30 19.26.12 (D5E6F7A8).jpg")
-+            ),
-+            "Photo 2026-11-30 19.26.12.jpg"
-+        );
++        for tagged in [
++            "/cache/media/Photo 2026-11-30 19.26.12 (9f86d081884c7d65).jpg",
++            "/cache/media/Photo 2026-11-30 19.26.12 (D5E6F7A8).jpg",
++        ] {
++            assert_eq!(
++                attachment_name(&photo, Path::new(tagged)),
++                "Photo 2026-11-30 19.26.12.jpg"
++            );
++        }
 +        assert_eq!(
 +            attachment_name(&photo, Path::new("/cache/media/1_s_whatsapp_net-ABC.jpg")),
 +            "1_s_whatsapp_net-ABC.jpg"

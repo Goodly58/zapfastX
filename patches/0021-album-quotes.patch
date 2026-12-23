@@ -1,5 +1,5 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index aa58158..b6b5030 100644
+index aa581583..b6b50303 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -12,6 +12,7 @@ use crate::model::{
@@ -12,7 +12,7 @@ index aa58158..b6b5030 100644
  mod calls;
 diff --git a/src/archive/album_quotes.rs b/src/archive/album_quotes.rs
 new file mode 100644
-index 0000000..9b47ccf
+index 00000000..9b47ccf7
 --- /dev/null
 +++ b/src/archive/album_quotes.rs
 @@ -0,0 +1,178 @@
@@ -195,10 +195,10 @@ index 0000000..9b47ccf
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 5e6e7a1..d28594b 100644
+index f8b41867..d6c39956 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -11692,6 +11692,10 @@ impl Worker {
+@@ -11971,6 +11971,10 @@ impl Worker {
      fn polish(&self, message: &mut Message) {
          self.polish_poll(message);
          if let Some(quoted) = message.quoted.as_mut() {

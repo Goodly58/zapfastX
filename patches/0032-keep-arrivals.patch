@@ -1,5 +1,5 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index 1ce4cb9..313c7c0 100644
+index 1ce4cb91..313c7c01 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -13,6 +13,8 @@ use crate::model::{
@@ -22,7 +22,7 @@ index 1ce4cb9..313c7c0 100644
          Ok(())
 diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
 new file mode 100644
-index 0000000..0f569a5
+index 00000000..0f569a5c
 --- /dev/null
 +++ b/src/archive/arrivals.rs
 @@ -0,0 +1,297 @@
@@ -324,7 +324,7 @@ index 0000000..0f569a5
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d517cac..8140e3c 100644
+index c5eaee1e..b71eef22 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -39,6 +39,7 @@ use whatsapp_rust::waproto::protobuf::Message as _;
@@ -335,7 +335,7 @@ index d517cac..8140e3c 100644
  mod blocking;
  mod bot_names;
  mod bot_replies;
-@@ -1245,6 +1246,20 @@ pub async fn run(
+@@ -1276,6 +1277,20 @@ pub async fn run(
              }
          }
      };
@@ -353,10 +353,10 @@ index d517cac..8140e3c 100644
 +            Err(_) => None,
 +        }
 +    };
-     // No send runs yet, so one still noted was cut off when ZapFast last quit.
-     match archive.fail_cut_off_sends() {
-         Ok(0) => {}
-@@ -1442,9 +1457,12 @@ pub async fn run(
+     // Commands sent while the archive opened stay queued in their order, but the devices picked in
+     // Settings apply before the link starts: a call can ring before the queue is read.
+     let mut early: VecDeque<Command> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
+@@ -1502,9 +1517,12 @@ pub async fn run(
          early: Default::default(),
          link_watch: Default::default(),
          heartbeat,
@@ -369,7 +369,7 @@ index d517cac..8140e3c 100644
      crate::kept_revokes::load(&worker.archive);
      crate::group_mentions::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
-@@ -1591,6 +1609,8 @@ pub async fn run(
+@@ -1652,6 +1670,8 @@ pub async fn run(
                  worker.pump_poll_votes();
                  worker.pump_poll_history();
                  worker.pump_prefetch();
@@ -378,7 +378,7 @@ index d517cac..8140e3c 100644
                  worker.expire_timer_acks();
                  worker.prune_waiting_receipts();
                  worker.reconcile_call().await;
-@@ -1627,7 +1647,9 @@ impl Worker {
+@@ -1688,7 +1708,9 @@ impl Worker {
              };
              self.runtime_event(event).await;
          }
@@ -389,7 +389,7 @@ index d517cac..8140e3c 100644
      }
  
      /// Handles one event from the protocol runtime.
-@@ -1641,6 +1663,10 @@ impl Worker {
+@@ -1702,6 +1724,10 @@ impl Worker {
              .into(),
              _ => std::borrow::Cow::Borrowed("handling a runtime event"),
          });
@@ -400,7 +400,7 @@ index d517cac..8140e3c 100644
          match event {
              RuntimeEvent::WhatsApp { session, event } => {
                  self.whatsapp_event(session, event).await;
-@@ -1801,6 +1827,8 @@ fn privacy_backoff(attempts: u32) -> Duration {
+@@ -1884,6 +1910,8 @@ fn privacy_backoff(attempts: u32) -> Duration {
  
  struct UiEvents {
      sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -409,7 +409,7 @@ index d517cac..8140e3c 100644
      generation: u64,
      /// The account session this connection belongs to: its events reach the
      /// worker only while that session is still the worker's.
-@@ -1809,6 +1837,10 @@ struct UiEvents {
+@@ -1892,6 +1920,10 @@ struct UiEvents {
  
  impl wa_events::EventHandler for UiEvents {
      fn handle_event(&self, event: Arc<wa_events::Event>) {
@@ -420,7 +420,7 @@ index d517cac..8140e3c 100644
          let event = if matches!(
              event.as_ref(),
              wa_events::Event::DeleteMessageForMeUpdate(_)
-@@ -1961,6 +1993,8 @@ struct Worker {
+@@ -2044,6 +2076,8 @@ struct Worker {
      early: early_events::EarlyEvents,
      /// Notices a link that stays open after a sleep but carries nothing.
      link_watch: link_watch::LinkWatch,
@@ -429,7 +429,7 @@ index d517cac..8140e3c 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -3884,6 +3918,7 @@ impl Worker {
+@@ -3988,6 +4022,7 @@ impl Worker {
              )
              .with_event_handler(UiEvents {
                  sender,
@@ -437,16 +437,16 @@ index d517cac..8140e3c 100644
                  generation: self.privacy_generation,
                  session: self.account_session,
              })
-@@ -5522,6 +5557,8 @@ impl Worker {
-         if let Err(error) = self.archive.clear() {
-             log::warn!("could not clear the archive: {error}");
-         }
+@@ -5668,6 +5703,8 @@ impl Worker {
+         let _ = self
+             .archive
+             .set_meta(wasa_recovery::WASA_ROOTS_RECOVERED, "complete");
 +        // Patched build: see `arrivals`.
 +        self.forget_all_arrivals();
          self.lid_to_pn.clear();
          self.contacts.clear();
          self.group_info_requested.clear();
-@@ -23371,6 +23408,7 @@ mod receipt_tests {
+@@ -24196,6 +24233,7 @@ mod receipt_tests {
              early: Default::default(),
              link_watch: Default::default(),
              heartbeat: Default::default(),
@@ -454,7 +454,7 @@ index d517cac..8140e3c 100644
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-@@ -29510,6 +29548,7 @@ mod chat_removal_tests {
+@@ -30615,6 +30653,7 @@ mod chat_removal_tests {
          let (sender, mut inbox) = mpsc::unbounded_channel();
          let old = UiEvents {
              sender: sender.clone(),
@@ -462,7 +462,7 @@ index d517cac..8140e3c 100644
              generation: 0,
              session: worker.account_session,
          };
-@@ -29542,6 +29581,7 @@ mod chat_removal_tests {
+@@ -30647,6 +30686,7 @@ mod chat_removal_tests {
          assert_eq!(stored(&worker, CHAT), ["m100", "m200"]);
          let current = UiEvents {
              sender,
@@ -472,7 +472,7 @@ index d517cac..8140e3c 100644
          };
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
 new file mode 100644
-index 0000000..fcfbaab
+index 00000000..fcfbaab3
 --- /dev/null
 +++ b/src/backend/worker/arrivals.rs
 @@ -0,0 +1,367 @@

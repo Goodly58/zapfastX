@@ -1,5 +1,5 @@
 diff --git a/src/account.rs b/src/account.rs
-index f349007..fc4b775 100644
+index fe304f17..2807089d 100644
 --- a/src/account.rs
 +++ b/src/account.rs
 @@ -33,6 +33,8 @@ pub struct Account {
@@ -11,7 +11,7 @@ index f349007..fc4b775 100644
      pub me: Option<String>,
      pub me_lid: Option<String>,
      pub me_name: Option<String>,
-@@ -249,6 +251,7 @@ impl Account {
+@@ -254,6 +256,7 @@ impl Account {
              link: LinkStatus::Starting,
              syncing: false,
              sync_percent: None,
@@ -20,10 +20,10 @@ index f349007..fc4b775 100644
              me_lid: None,
              me_name: None,
 diff --git a/src/app.rs b/src/app.rs
-index 2c4b5d7..c755af3 100644
+index fdbc27f9..a75c4974 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -5301,6 +5301,7 @@ impl App {
+@@ -5412,6 +5412,7 @@ impl App {
                  }
              }
              Event::SyncProgress(percent) => self.sync_percent = Some(percent),
@@ -31,7 +31,7 @@ index 2c4b5d7..c755af3 100644
              Event::OlderFetched { chat, more, silent } => {
                  let conversation = self.conversations.entry(chat).or_default();
                  if silent {
-@@ -5853,6 +5854,10 @@ impl App {
+@@ -5970,6 +5971,10 @@ impl App {
  
      /// Updates one account's link state, discarding its drafts when it is unlinked.
      fn handle_link(&mut self, status: LinkStatus, live: bool) {
@@ -42,7 +42,7 @@ index 2c4b5d7..c755af3 100644
          // Only a drop after being connected is news; the startup sequence
          // (Starting, Connecting, Connected) stays silent. An account that is
          // not on screen is never announced.
-@@ -14490,6 +14495,24 @@ mod tests {
+@@ -14843,6 +14848,24 @@ mod tests {
          assert!(spoken.last().unwrap().starts_with("Back online"));
      }
  
@@ -68,10 +68,10 @@ index 2c4b5d7..c755af3 100644
      fn startup_connection_is_not_announced() {
          let root = tempfile::tempdir().unwrap();
 diff --git a/src/backend.rs b/src/backend.rs
-index ec0615c..6966819 100644
+index b29a826e..eace094d 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -1666,6 +1666,9 @@ pub enum Event {
+@@ -1682,6 +1682,9 @@ pub enum Event {
      Syncing(bool),
      /// Reported history-sync percentage.
      SyncProgress(u32),
@@ -82,7 +82,7 @@ index ec0615c..6966819 100644
      /// `silent` marks a background page the reader did not ask for, which must
      /// not count against the phone's answers.
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d39a002..8295aa6 100644
+index 8574a991..26f70f0f 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -44,6 +44,8 @@ mod blocking;
@@ -94,7 +94,7 @@ index d39a002..8295aa6 100644
  #[cfg(test)]
  mod catch_up_bench;
  mod channel_pictures;
-@@ -1459,6 +1461,7 @@ pub async fn run(
+@@ -1519,6 +1521,7 @@ pub async fn run(
          link_watch: Default::default(),
          heartbeat,
          arrivals: Default::default(),
@@ -102,7 +102,7 @@ index d39a002..8295aa6 100644
          quote_recovery: Default::default(),
          forward_queue: None,
      };
-@@ -1999,6 +2002,8 @@ struct Worker {
+@@ -2082,6 +2085,8 @@ struct Worker {
      link_watch: link_watch::LinkWatch,
      /// Patched build: incoming messages kept until filed.
      arrivals: arrivals::State,
@@ -111,7 +111,7 @@ index d39a002..8295aa6 100644
      /// Patched build: asks the phone for quoted messages never filed.
      quote_recovery: quote_recovery::State,
      /// Patched build: tells the stall guard the loop came round, and what
-@@ -5116,6 +5121,8 @@ impl Worker {
+@@ -5251,6 +5256,8 @@ impl Worker {
                      }
                      self.ingest(&inbound.message, &inbound.info);
                  }
@@ -120,7 +120,7 @@ index d39a002..8295aa6 100644
              }
              E::UndecryptableMessage(undecryptable) => {
                  self.resolve_lid_chat(&undecryptable.info.source.chat).await;
-@@ -5472,7 +5479,13 @@ impl Worker {
+@@ -5610,7 +5617,13 @@ impl Worker {
                  self.emit(self.me_event());
                  self.push_name_synced();
              }
@@ -135,7 +135,7 @@ index d39a002..8295aa6 100644
              E::ServerAck(ack) => self.server_ack(ack),
              _ => {}
          }
-@@ -23432,6 +23445,7 @@ mod receipt_tests {
+@@ -24257,6 +24270,7 @@ mod receipt_tests {
              link_watch: Default::default(),
              heartbeat: Default::default(),
              arrivals: Default::default(),
@@ -145,7 +145,7 @@ index d39a002..8295aa6 100644
          };
 diff --git a/src/backend/worker/catch_up.rs b/src/backend/worker/catch_up.rs
 new file mode 100644
-index 0000000..37e6cb3
+index 00000000..37e6cb35
 --- /dev/null
 +++ b/src/backend/worker/catch_up.rs
 @@ -0,0 +1,215 @@
@@ -365,7 +365,7 @@ index 0000000..37e6cb3
 +    }
 +}
 diff --git a/src/ui/mod.rs b/src/ui/mod.rs
-index 0173a61..fa1a9c7 100644
+index 0173a619..fa1a9c7e 100644
 --- a/src/ui/mod.rs
 +++ b/src/ui/mod.rs
 @@ -583,6 +583,14 @@ fn drop_target(app: &mut App, ctx: &egui::Context) {

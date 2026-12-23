@@ -1,10 +1,10 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index ebb4ec4..e367f5e 100644
+index b2cba2b4..b2d33ae1 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1315,6 +1315,9 @@ pub async fn run(
+@@ -1367,6 +1367,9 @@ pub async fn run(
              && archive
-                 .set_meta(star_recovery::STARS_RECOVERED, "complete")
+                 .set_meta(wasa_recovery::WASA_ROOTS_RECOVERED, "complete")
                  .is_ok());
 +    // Patched build: a watcher outside the runtime notices a stuck loop.
 +    let heartbeat = crate::stall_guard::Heartbeat::watched(waker.clone());
@@ -12,7 +12,7 @@ index ebb4ec4..e367f5e 100644
      let mut worker = Worker {
          cache_drops_after_commit: Default::default(),
          locale,
-@@ -1437,6 +1440,7 @@ pub async fn run(
+@@ -1497,6 +1500,7 @@ pub async fn run(
          receipts_pruned: Instant::now(),
          early: Default::default(),
          link_watch: Default::default(),
@@ -20,7 +20,7 @@ index ebb4ec4..e367f5e 100644
          forward_queue: None,
      };
      worker.load_state();
-@@ -1467,6 +1471,8 @@ pub async fn run(
+@@ -1527,6 +1531,8 @@ pub async fn run(
      let mut wa_events = wa_events;
      let mut tick = tokio::time::interval(link_watch::CHECK_INTERVAL);
      'commands: loop {
@@ -29,7 +29,7 @@ index ebb4ec4..e367f5e 100644
          let deadline = worker.sync_deadline;
          // Cloned before the select so its branches never borrow the worker: a live call is the only
          // thing that gives either of these a receiver.
-@@ -1548,6 +1554,7 @@ pub async fn run(
+@@ -1609,6 +1615,7 @@ pub async fn run(
                  worker.emit_chats();
              }
              _ = tick.tick() => {
@@ -37,7 +37,7 @@ index ebb4ec4..e367f5e 100644
                  worker.watch_link();
                  // Patched build: send the scheduled messages that came due.
                  if matches!(worker.status, LinkStatus::Connected) {
-@@ -1622,6 +1629,15 @@ impl Worker {
+@@ -1683,6 +1690,15 @@ impl Worker {
  
      /// Handles one event from the protocol runtime.
      async fn runtime_event(&mut self, event: RuntimeEvent) {
@@ -53,7 +53,7 @@ index ebb4ec4..e367f5e 100644
          match event {
              RuntimeEvent::WhatsApp { session, event } => {
                  self.whatsapp_event(session, event).await;
-@@ -1942,6 +1958,9 @@ struct Worker {
+@@ -2025,6 +2041,9 @@ struct Worker {
      early: early_events::EarlyEvents,
      /// Notices a link that stays open after a sleep but carries nothing.
      link_watch: link_watch::LinkWatch,
@@ -63,7 +63,7 @@ index ebb4ec4..e367f5e 100644
      /// Serial background phone-history prefetch.
      prefetch: prefetch::State,
      chat_export: chat_export::State,
-@@ -8158,6 +8177,11 @@ impl Worker {
+@@ -8406,6 +8425,11 @@ impl Worker {
  
      /// Applies a UI or task command after checking current send permissions.
      async fn handle_command(&mut self, command: Command) {
@@ -75,7 +75,7 @@ index ebb4ec4..e367f5e 100644
          let destination = match &command {
              Command::SendText { chat, .. }
              | Command::ReplyInteractive { chat, .. }
-@@ -23330,6 +23354,7 @@ mod receipt_tests {
+@@ -24155,6 +24179,7 @@ mod receipt_tests {
              receipts_pruned: Instant::now(),
              early: Default::default(),
              link_watch: Default::default(),
@@ -84,7 +84,7 @@ index ebb4ec4..e367f5e 100644
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
 diff --git a/src/lib.rs b/src/lib.rs
-index b78deba..b4f981b 100644
+index b78deba6..b4f981bf 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -59,6 +59,8 @@ pub mod safety;
@@ -97,10 +97,10 @@ index b78deba..b4f981b 100644
  pub mod sticker_search;
  pub mod target;
 diff --git a/src/main.rs b/src/main.rs
-index f2f79e1..1f44a82 100644
+index b12de45b..2820ebbe 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -535,6 +535,8 @@ fn run() -> eframe::Result<()> {
+@@ -537,6 +537,8 @@ fn run() -> eframe::Result<()> {
              )
          })?;
      drop(instance);
@@ -111,7 +111,7 @@ index f2f79e1..1f44a82 100644
  
 diff --git a/src/stall_guard.rs b/src/stall_guard.rs
 new file mode 100644
-index 0000000..507a954
+index 00000000..507a954a
 --- /dev/null
 +++ b/src/stall_guard.rs
 @@ -0,0 +1,384 @@
@@ -500,7 +500,7 @@ index 0000000..507a954
 +    }
 +}
 diff --git a/src/ui/mod.rs b/src/ui/mod.rs
-index 9554a0f..0173a61 100644
+index 9554a0f9..0173a619 100644
 --- a/src/ui/mod.rs
 +++ b/src/ui/mod.rs
 @@ -31,6 +31,7 @@ pub mod picker;
@@ -524,7 +524,7 @@ index 9554a0f..0173a61 100644
      let (icon, text, color, retry, download) = match &app.link {
 diff --git a/src/ui/stall.rs b/src/ui/stall.rs
 new file mode 100644
-index 0000000..ece52d7
+index 00000000..ece52d73
 --- /dev/null
 +++ b/src/ui/stall.rs
 @@ -0,0 +1,59 @@

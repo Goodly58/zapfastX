@@ -1,5 +1,5 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index 313c7c0..6bae2c0 100644
+index 313c7c01..6bae2c0e 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -30,6 +30,9 @@ pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
@@ -14,7 +14,7 @@ index 313c7c0..6bae2c0 100644
  #[cfg(test)]
 diff --git a/src/archive/quote_gaps.rs b/src/archive/quote_gaps.rs
 new file mode 100644
-index 0000000..93f8f3a
+index 00000000..93f8f3a1
 --- /dev/null
 +++ b/src/archive/quote_gaps.rs
 @@ -0,0 +1,142 @@
@@ -161,7 +161,7 @@ index 0000000..93f8f3a
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 8140e3c..a248083 100644
+index b71eef22..9a30dcbd 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -67,6 +67,7 @@ mod new_group;
@@ -172,7 +172,7 @@ index 8140e3c..a248083 100644
  mod star_recovery;
  mod statuses;
  mod sticker_pace;
-@@ -1458,6 +1459,7 @@ pub async fn run(
+@@ -1518,6 +1519,7 @@ pub async fn run(
          link_watch: Default::default(),
          heartbeat,
          arrivals: Default::default(),
@@ -180,7 +180,7 @@ index 8140e3c..a248083 100644
          forward_queue: None,
      };
      worker.load_state();
-@@ -1611,6 +1613,8 @@ pub async fn run(
+@@ -1672,6 +1674,8 @@ pub async fn run(
                  worker.pump_prefetch();
                  // Patched build: what an earlier run left unfiled.
                  worker.file_leftover_arrivals();
@@ -189,7 +189,7 @@ index 8140e3c..a248083 100644
                  worker.expire_timer_acks();
                  worker.prune_waiting_receipts();
                  worker.reconcile_call().await;
-@@ -1995,6 +1999,8 @@ struct Worker {
+@@ -2078,6 +2082,8 @@ struct Worker {
      link_watch: link_watch::LinkWatch,
      /// Patched build: incoming messages kept until filed.
      arrivals: arrivals::State,
@@ -198,7 +198,7 @@ index 8140e3c..a248083 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -5095,6 +5101,10 @@ impl Worker {
+@@ -5230,6 +5236,10 @@ impl Worker {
              E::Messages(batch) => {
                  for inbound in batch.messages.iter() {
                      self.resolve_lid_chat(&inbound.info.source.chat).await;
@@ -209,7 +209,7 @@ index 8140e3c..a248083 100644
                      self.ingest(&inbound.message, &inbound.info);
                  }
              }
-@@ -6961,6 +6971,10 @@ impl Worker {
+@@ -7190,6 +7200,10 @@ impl Worker {
          if poll_baseline && let Err(error) = self.archive.mark_poll_history(&chat, &message.id) {
              log::warn!("could not store a live poll baseline: {error}");
          }
@@ -220,7 +220,7 @@ index 8140e3c..a248083 100644
          // History is filed elsewhere, so this is a live message, ours or
          // theirs. A duplicate delivery or one older than the archiving does
          // not bring the chat back.
-@@ -23409,6 +23423,7 @@ mod receipt_tests {
+@@ -24234,6 +24248,7 @@ mod receipt_tests {
              link_watch: Default::default(),
              heartbeat: Default::default(),
              arrivals: Default::default(),
@@ -230,7 +230,7 @@ index 8140e3c..a248083 100644
          worker.archive.set_meta("me_pn", ME).unwrap();
 diff --git a/src/backend/worker/quote_recovery.rs b/src/backend/worker/quote_recovery.rs
 new file mode 100644
-index 0000000..b96593c
+index 00000000..b96593cb
 --- /dev/null
 +++ b/src/backend/worker/quote_recovery.rs
 @@ -0,0 +1,508 @@

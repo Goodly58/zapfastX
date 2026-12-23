@@ -1,5 +1,5 @@
 diff --git a/src/bidi.rs b/src/bidi.rs
-index 1bfb558..f185ca0 100644
+index 1bfb5584..f185ca09 100644
 --- a/src/bidi.rs
 +++ b/src/bidi.rs
 @@ -37,7 +37,22 @@ pub fn layout_editor(
@@ -37,7 +37,7 @@ index 1bfb558..f185ca0 100644
  
  /// Places each line of `galley` in visual order and records logical caret
 diff --git a/src/markup.rs b/src/markup.rs
-index 4bf0ed8..0f2d0d1 100644
+index 6ef890d5..55415300 100644
 --- a/src/markup.rs
 +++ b/src/markup.rs
 @@ -4,10 +4,13 @@
@@ -75,7 +75,7 @@ index 4bf0ed8..0f2d0d1 100644
  }
  
  /// Lays text out within `max_width`.
-@@ -335,7 +351,136 @@ fn tally(read: usize) {
+@@ -354,7 +370,136 @@ fn tally(read: usize) {
      let _ = read;
  }
  
@@ -212,7 +212,7 @@ index 4bf0ed8..0f2d0d1 100644
      let mut spans = Vec::new();
      let mut in_block = false;
      let mut first = true;
-@@ -351,6 +496,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -370,6 +515,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
          // A standalone ``` toggles a block. Inline ``` is handled below.
          if trimmed.trim() == "```" {
              in_block = !in_block;
@@ -222,7 +222,7 @@ index 4bf0ed8..0f2d0d1 100644
              continue;
          }
          if in_block {
-@@ -367,8 +515,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -386,8 +534,9 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
              quote = true;
              content = rest;
              spans.push(Span {
@@ -233,7 +233,7 @@ index 4bf0ed8..0f2d0d1 100644
                  ..Default::default()
              });
          }
-@@ -379,7 +528,11 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -398,7 +547,11 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
              .find_map(|marker| body.strip_prefix(marker));
          if let Some(rest) = bullet {
              spans.push(Span {
@@ -246,7 +246,7 @@ index 4bf0ed8..0f2d0d1 100644
                  quote,
                  ..Default::default()
              });
-@@ -387,7 +540,10 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
+@@ -406,7 +559,10 @@ fn parse(text: &str, mentions: &[Mention]) -> Vec<Span> {
          }
          for mut span in inline(content) {
              span.quote = quote;
@@ -258,7 +258,7 @@ index 4bf0ed8..0f2d0d1 100644
                  spans.push(span);
              } else {
                  spans.extend(link_and_mention(span, mentions));
-@@ -429,11 +585,13 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -448,11 +604,13 @@ fn inline(line: &str) -> Vec<Span> {
              && close > i + 3
          {
              flush(&mut run, &mut spans, flags);
@@ -272,7 +272,7 @@ index 4bf0ed8..0f2d0d1 100644
              i = close + 3;
              continue;
          }
-@@ -443,11 +601,13 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -462,11 +620,13 @@ fn inline(line: &str) -> Vec<Span> {
              let close = i + 1 + close;
              if close > i + 1 {
                  flush(&mut run, &mut spans, flags);
@@ -286,7 +286,7 @@ index 4bf0ed8..0f2d0d1 100644
                  i = close + 1;
                  continue;
              }
-@@ -461,12 +621,14 @@ fn inline(line: &str) -> Vec<Span> {
+@@ -480,12 +640,14 @@ fn inline(line: &str) -> Vec<Span> {
              if flags[index] {
                  if is_closer(&chars, i) {
                      flush(&mut run, &mut spans, flags);
@@ -301,7 +301,7 @@ index 4bf0ed8..0f2d0d1 100644
                  flags[index] = true;
                  i += 1;
                  continue;
-@@ -1261,6 +1423,220 @@ mod tests {
+@@ -1280,6 +1442,220 @@ mod tests {
          );
      }
  
@@ -523,7 +523,7 @@ index 4bf0ed8..0f2d0d1 100644
      fn the_last_closer_answers_what_a_search_ahead_did() {
          // The search each opener used to run, to check the shortcut against.
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 87f80dc..f60f8d6 100644
+index e04f028c..84afc8be 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
 @@ -1812,7 +1812,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
@@ -570,7 +570,7 @@ index 87f80dc..f60f8d6 100644
                                  )
                                  .0
                                  .size()
-@@ -2409,6 +2405,35 @@ fn whole_points(points: f32) -> i8 {
+@@ -2429,6 +2425,35 @@ fn whole_points(points: f32) -> i8 {
      points.floor().clamp(0.0, f32::from(i8::MAX)) as i8
  }
  

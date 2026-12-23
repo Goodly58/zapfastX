@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index a135de7..88d1fb3 100644
+index 2d4c5223..15a3827d 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -11697,6 +11697,8 @@ impl App {
+@@ -11964,6 +11964,8 @@ impl App {
              self.window_focused = false;
          }
          self.report_presence();
@@ -12,10 +12,10 @@ index a135de7..88d1fb3 100644
          self.track_focus(ctx, Instant::now());
          self.handle_tray();
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 8d479e5..788ac67 100644
+index 30dcad92..8e23793a 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1543,6 +1543,12 @@ pub async fn run(
+@@ -1604,6 +1604,12 @@ pub async fn run(
                          worker.send_scheduled(item).await;
                      }
                  }
@@ -28,7 +28,7 @@ index 8d479e5..788ac67 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -3205,8 +3211,21 @@ impl Worker {
+@@ -3309,8 +3315,21 @@ impl Worker {
      fn measure_storage(&mut self, token: u64, clear: bool) {
          let dir = self.dirs.media_cache_dir();
          let commands = self.commands.clone();
@@ -52,7 +52,7 @@ index 8d479e5..788ac67 100644
              }
              let stats = match measure_media(&dir) {
 diff --git a/src/lib.rs b/src/lib.rs
-index 101614c..e875ebe 100644
+index 101614c7..e875ebe8 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -39,6 +39,7 @@ pub mod lottie;
@@ -65,7 +65,7 @@ index 101614c..e875ebe 100644
  pub mod model;
 diff --git a/src/media_cleanup.rs b/src/media_cleanup.rs
 new file mode 100644
-index 0000000..5af1026
+index 00000000..5af10269
 --- /dev/null
 +++ b/src/media_cleanup.rs
 @@ -0,0 +1,130 @@
@@ -200,10 +200,10 @@ index 0000000..5af1026
 +    failed.map_or(Ok(()), Err)
 +}
 diff --git a/src/settings.rs b/src/settings.rs
-index a23e543..318478d 100644
+index c3d3959f..af35eee3 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -614,6 +614,8 @@ pub struct Settings {
+@@ -617,6 +617,8 @@ pub struct Settings {
      pub screen_privacy: ScreenPrivacy,
      /// Patched build: never tell WhatsApp this window is online.
      pub ghost_mode: bool,
@@ -211,9 +211,9 @@ index a23e543..318478d 100644
 +    pub clean_old_media: bool,
  }
  
- impl Default for Settings {
-@@ -673,6 +675,7 @@ impl Default for Settings {
-             window_maximized: false,
+ /// The devices picked in Settings, each by the system's own id for it
+@@ -791,6 +793,7 @@ impl Default for Settings {
+             devices: DevicePreferences::default(),
              screen_privacy: ScreenPrivacy::default(),
              ghost_mode: false,
 +            clean_old_media: false,
@@ -221,10 +221,10 @@ index a23e543..318478d 100644
      }
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index e5292fe..63e55dc 100644
+index 01d4f303..b0642d27 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -917,6 +917,15 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -938,6 +938,15 @@ fn sections(app: &App) -> Vec<Section> {
          ],
          storage_usage,
      );
