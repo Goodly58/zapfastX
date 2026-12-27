@@ -70,6 +70,24 @@ Right-click Send to send text, photos or files later, up to a week ahead. Waitin
 
 </details>
 <details>
+<summary><b>Messages scheduled in WhatsApp</b></summary>
+
+One that someone schedules in WhatsApp opens in the chat at its time, instead of showing as unsupported. Based on work by [8bury](https://github.com/8bury) ([crmne/zapfast#1621](https://github.com/crmne/zapfast/pull/1621)).
+
+</details>
+<details>
+<summary><b>Group activity</b></summary>
+
+Lines between a group's messages say who joined, left, was added or removed, and what changed about the group (Settings → Chats).
+
+</details>
+<details>
+<summary><b>Mentions in muted groups</b></summary>
+
+Pick whether mentions and replies still notify you from a muted group, and whether @all does too (Settings → Notifications).
+
+</details>
+<details>
 <summary><b>Reminders</b></summary>
 
 Right-click a message → **Remind me** to get a notification about it later. Clicking the notification opens the message.
