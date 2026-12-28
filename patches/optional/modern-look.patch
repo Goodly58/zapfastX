@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index e32333b..6fa1685 100644
+index 18e7ed3..893fc1e 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -1610,6 +1610,8 @@ impl App {
+@@ -2038,6 +2038,8 @@ impl App {
                  ThemeChoice::Messages => Palette::messages(),
                  _ => Palette::dark(),
              });
@@ -11,8 +11,8 @@ index e32333b..6fa1685 100644
          let locale = crate::i18n::resolve(settings.interface_language);
          // With a password set, ZapFast starts locked.
          let app_lock = crate::app_lock::AppLock::new(settings.app_lock_hash.is_some());
-@@ -7502,19 +7504,21 @@ impl App {
-                 Palette::light()
+@@ -9792,19 +9794,21 @@ impl App {
+                 palette
              }
          });
 +        crate::modern::set(self.settings.modern_look);
@@ -37,7 +37,7 @@ index e32333b..6fa1685 100644
          {
              self.theme_transition.begin(ctx);
              if self.theme_transition.holding(ctx) {
-@@ -11653,7 +11657,7 @@ impl App {
+@@ -14917,7 +14921,7 @@ impl App {
      #[cfg(target_os = "macos")]
      pub fn match_window_transparency(&mut self, ctx: &egui::Context, transparent: bool) {
          let wanted = crate::backdrop::transparent_window(
@@ -60,10 +60,10 @@ index 5da42ec..0cd5583 100644
  }
  
 diff --git a/src/demo.rs b/src/demo.rs
-index a2e560f..856e7c0 100644
+index 5a6b68c..cd07ca3 100644
 --- a/src/demo.rs
 +++ b/src/demo.rs
-@@ -3319,6 +3319,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
+@@ -4471,6 +4471,13 @@ pub fn apply_flags(app: &mut App, page: Option<&str>) {
              "light" => {
                  app.settings.theme = ThemeChoice::Light;
              }
@@ -78,10 +78,10 @@ index a2e560f..856e7c0 100644
                  app.settings.theme = ThemeChoice::Messages;
              }
 diff --git a/src/lib.rs b/src/lib.rs
-index 18d9f08..dbb455b 100644
+index ad0ff78..c13e6d0 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -43,6 +43,7 @@ pub mod media_cleanup;
+@@ -51,6 +51,7 @@ pub mod media_cleanup;
  pub mod media_pause;
  pub mod mentions;
  pub mod model;
@@ -90,10 +90,10 @@ index 18d9f08..dbb455b 100644
  pub mod nav;
  pub mod new_group;
 diff --git a/src/main.rs b/src/main.rs
-index 0fdc6ee..1939484 100644
+index 1480a31..98be0e9 100644
 --- a/src/main.rs
 +++ b/src/main.rs
-@@ -446,7 +446,7 @@ fn run() -> eframe::Result<()> {
+@@ -467,7 +467,7 @@ fn run() -> eframe::Result<()> {
              // later.
              let transparent = lease.peek(|app: &app::App| {
                  zapfast::backdrop::transparent_window(
@@ -104,10 +104,10 @@ index 0fdc6ee..1939484 100644
              });
 diff --git a/src/modern.rs b/src/modern.rs
 new file mode 100644
-index 0000000..5483e37
+index 0000000..cefcc2d
 --- /dev/null
 +++ b/src/modern.rs
-@@ -0,0 +1,272 @@
+@@ -0,0 +1,274 @@
 +//! ZapFastX's Modern look, a toggle in Settings → Appearance.
 +//!
 +//! It turns on the glass ZapFast already draws for its Messages theme (a
@@ -195,6 +195,7 @@ index 0000000..5483e37
 +        bubble_out: Color32::from_rgb(0x30, 0x30, 0x36),
 +        link: Color32::from_rgb(0x6c, 0xb6, 0xff),
 +        read: Color32::from_rgb(0x53, 0xbd, 0xeb),
++        focus: None,
 +        bubbles: BubbleStyle::WhatsApp,
 +    }
 +}
@@ -225,6 +226,7 @@ index 0000000..5483e37
 +        bubble_out: Color32::from_rgb(0xec, 0xec, 0xef),
 +        link: Color32::from_rgb(0x0a, 0x66, 0xc2),
 +        read: Color32::from_rgb(0x02, 0x7e, 0xb5),
++        focus: None,
 +        bubbles: BubbleStyle::WhatsApp,
 +    }
 +}
@@ -381,10 +383,10 @@ index 0000000..5483e37
 +    }
 +}
 diff --git a/src/settings.rs b/src/settings.rs
-index b8d6931..149242b 100644
+index 00b9cbd..4f3b645 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -462,6 +462,8 @@ pub struct Settings {
+@@ -509,6 +509,8 @@ pub struct Settings {
      #[serde(default)]
      pub version: u32,
      pub theme: ThemeChoice,
@@ -393,7 +395,7 @@ index b8d6931..149242b 100644
      /// Whether a `"system"` theme is really Messages. The file says
      /// `"system"` for Messages, which releases before it read as Follow
      /// system instead of rejecting the whole file; this marks the rest.
-@@ -620,6 +622,7 @@ impl Default for Settings {
+@@ -809,6 +811,7 @@ impl Default for Settings {
          Self {
              version: SETTINGS_VERSION,
              theme: ThemeChoice::System,
@@ -402,10 +404,10 @@ index b8d6931..149242b 100644
              font: FontChoice::System,
              custom_titlebar: false,
 diff --git a/src/theme.rs b/src/theme.rs
-index d51b5a5..fb5fa07 100644
+index 5b91f19..bb73ebd 100644
 --- a/src/theme.rs
 +++ b/src/theme.rs
-@@ -254,7 +254,7 @@ impl Palette {
+@@ -236,7 +236,7 @@ impl Palette {
      /// pills and tints, on every platform. Whether the desktop also shows
      /// through the window is [`crate::backdrop::active`].
      pub fn vibrant(&self) -> bool {
@@ -415,10 +417,10 @@ index d51b5a5..fb5fa07 100644
  
      /// The chat list's background. Over a window's material it only darkens
 diff --git a/src/ui/mod.rs b/src/ui/mod.rs
-index 9f4b177..625d653 100644
+index 394339f..0d6faa6 100644
 --- a/src/ui/mod.rs
 +++ b/src/ui/mod.rs
-@@ -178,8 +178,8 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
+@@ -212,8 +212,8 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
      }
      let search_overlay = pane::show(app, ui);
      let info_overlay = info::show(app, ui);
@@ -429,7 +431,7 @@ index 9f4b177..625d653 100644
          .show(ui, |ui| {
              // The top of every page drags the window, beneath its own
              // widgets: the empty pane, Settings, and the Calls tab's start.
-@@ -200,6 +200,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
+@@ -243,6 +243,7 @@ fn main_view(app: &mut App, ui: &mut egui::Ui, list_only: bool) {
                  Page::Wallpaper => settings::wallpaper_show(app, ui),
              }
          });
@@ -438,12 +440,12 @@ index 9f4b177..625d653 100644
          pane::show_overlay(app, ui.ctx(), region);
      }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 64847c9..cd01f8f 100644
+index 30165ec..d54dc3e 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -351,6 +351,14 @@ fn sections(app: &App) -> Vec<Section> {
-         Text::default()
-     };
+@@ -448,6 +448,14 @@ fn sections(app: &App) -> Vec<Section> {
+         app.accounts.len(),
+     );
      appearance.row(translated(locale, "Theme"), detail, theme_picker);
 +    appearance.toggle(
 +        translated(locale, "Modern look"),
@@ -457,10 +459,10 @@ index 64847c9..cd01f8f 100644
          translated(locale, "Font"),
          translated(
 diff --git a/src/ui/widgets.rs b/src/ui/widgets.rs
-index a7b87de..8b1f200 100644
+index 434e789..b0660eb 100644
 --- a/src/ui/widgets.rs
 +++ b/src/ui/widgets.rs
-@@ -1509,6 +1509,9 @@ pub fn bubble_shape(
+@@ -1881,6 +1881,9 @@ pub fn bubble_shape(
      pixels_per_point: f32,
      screen: egui::Rangef,
  ) -> egui::Shape {

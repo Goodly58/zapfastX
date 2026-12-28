@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 1c597b16..fd118c8f 100644
+index 7ed5566..4f6b763 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -7623,12 +7623,30 @@ impl App {
+@@ -8788,12 +8788,30 @@ impl App {
      /// Keeps following outgoing messages only when the reader was already at
      /// the newest edge. Sending from older history must not lose their place.
      fn follow_outgoing(&mut self) {
@@ -33,7 +33,7 @@ index 1c597b16..fd118c8f 100644
      /// Asks the chat list to follow a sent message's chat to the top. The list
      /// goes only if it was near the top already: a reader working down through
      /// older chats keeps their place.
-@@ -8993,6 +9011,7 @@ impl App {
+@@ -10266,6 +10284,7 @@ impl App {
                          Ok(draft) => {
                              self.poll_creating = true;
                              self.backend.send(Command::CreatePoll { chat, draft });
@@ -41,7 +41,7 @@ index 1c597b16..fd118c8f 100644
                              self.follow_sent_chat();
                          }
                          Err(error) => self.toast_error(error.said(self.locale)),
-@@ -10307,6 +10326,7 @@ impl App {
+@@ -11625,6 +11644,7 @@ impl App {
                          "Sending the sticker pack…",
                      ));
                      self.backend.send(Command::SendStickerPack { chat, dir });
@@ -49,7 +49,7 @@ index 1c597b16..fd118c8f 100644
                      self.follow_sent_chat();
                  }
              }
-@@ -13139,6 +13159,7 @@ impl App {
+@@ -14765,6 +14785,7 @@ impl App {
                      samples,
                      quoting,
                  });
@@ -57,7 +57,7 @@ index 1c597b16..fd118c8f 100644
                  self.follow_sent_chat();
              }
              Err(error) => self.recording_failed(&error),
-@@ -24864,6 +24885,27 @@ mod tests {
+@@ -28674,6 +28695,27 @@ mod tests {
          );
      }
  
@@ -86,20 +86,20 @@ index 1c597b16..fd118c8f 100644
          commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
      ) -> Option<Option<crate::model::ComposedPreview>> {
 diff --git a/src/archive.rs b/src/archive.rs
-index 649f8a54..aa581583 100644
+index 3a424cb..e5ce896 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
-@@ -31,6 +31,7 @@ mod receipts;
+@@ -33,6 +33,7 @@ mod receipts;
  mod reconcile;
  #[cfg(test)]
  mod reconcile_tests;
 +mod reply_reads;
  mod sending;
- mod stars;
- mod stickers;
+ #[cfg(test)]
+ mod shared_tests;
 diff --git a/src/archive/reply_reads.rs b/src/archive/reply_reads.rs
 new file mode 100644
-index 00000000..0b4244af
+index 0000000..0b4244a
 --- /dev/null
 +++ b/src/archive/reply_reads.rs
 @@ -0,0 +1,82 @@
@@ -186,10 +186,10 @@ index 00000000..0b4244af
 +    }
 +}
 diff --git a/src/backend.rs b/src/backend.rs
-index d667a646..b29a826e 100644
+index b4d1ffd..6105b9b 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -252,6 +252,13 @@ pub enum Command {
+@@ -304,6 +304,13 @@ pub enum Command {
      AddReminder(crate::reminders::Reminder),
      /// Patched build: drops a reminder.
      CancelReminder(u64),
@@ -204,10 +204,10 @@ index d667a646..b29a826e 100644
          chat: ChatId,
          latitude: f64,
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 5f401f71..f8b41867 100644
+index b94605e..d0878a8 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -8591,6 +8591,15 @@ impl Worker {
+@@ -9071,6 +9071,15 @@ impl Worker {
                      )));
                  }
              }
@@ -224,10 +224,10 @@ index 5f401f71..f8b41867 100644
                  if let Err(error) = crate::reminders::cancel(&self.archive, id) {
                      // Still saved, so it is listed again.
 diff --git a/src/settings.rs b/src/settings.rs
-index 7753d932..d10259c1 100644
+index 95cd413..0c69ce5 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -525,6 +525,9 @@ pub struct Settings {
+@@ -546,6 +546,9 @@ pub struct Settings {
      pub sync_group_reads: bool,
      /// ZapFastX: cover messages deleted for everyone until hovered.
      pub cover_deleted: bool,
@@ -237,7 +237,7 @@ index 7753d932..d10259c1 100644
      /// Colour selected in the wallpaper picker.
      pub wallpaper_color: WallpaperColor,
      /// Colour selected for the dark wallpaper picker.
-@@ -763,6 +766,7 @@ impl Default for Settings {
+@@ -791,6 +794,7 @@ impl Default for Settings {
              show_wallpaper: true,
              sync_group_reads: false,
              cover_deleted: false,
@@ -246,10 +246,10 @@ index 7753d932..d10259c1 100644
              dark_wallpaper_color: WallpaperColor::Theme,
              wallpaper_image: None,
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index 9756be1c..7f308060 100644
+index 248f2cb..8b03f73 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -656,6 +656,14 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -731,6 +731,14 @@ fn sections(app: &App) -> Vec<Section> {
          ),
          |settings| &mut settings.sync_group_reads,
      );

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 9a295651..873fbe23 100644
+index c7e2b73..9a52f61 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -3463,6 +3463,15 @@ impl App {
+@@ -4080,6 +4080,15 @@ impl App {
  
      /// Resolves a mention name without replacing our own name with "You".
      pub fn mention_name(&self, id: &str) -> String {
@@ -18,7 +18,7 @@ index 9a295651..873fbe23 100644
          if id == crate::mentions::ALL_ID {
              return crate::mentions::ALL_USER.to_owned();
          }
-@@ -9414,7 +9423,18 @@ impl App {
+@@ -10690,7 +10699,18 @@ impl App {
                  }
              }
              Action::OpenUrl(url) => {
@@ -36,13 +36,13 @@ index 9a295651..873fbe23 100644
 +                    }
 +                } else if let Some((token, video)) = crate::safety::call_link(&url) {
                      if crate::calls::group_calls_enabled() {
-                         self.dialog = Some(Dialog::ConfirmJoinCallLink { token, video });
-                     } else {
+                         let proxy = self.call_proxy_to_confirm();
+                         self.dialog = Some(Dialog::ConfirmJoinCallLink {
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 88c8417c..05d7a724 100644
+index c14cf5b..d484292 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1499,6 +1499,7 @@ pub async fn run(
+@@ -1591,6 +1591,7 @@ pub async fn run(
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
@@ -50,7 +50,7 @@ index 88c8417c..05d7a724 100644
      crate::kept_edits::load(&worker.archive);
      crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
      crate::reminders::load(&worker.archive, &worker.dirs.id);
-@@ -6083,6 +6084,9 @@ impl Worker {
+@@ -6509,6 +6510,9 @@ impl Worker {
  
      /// Returns raw mention tokens and canonical ids.
      fn mentions_of(&self, raw: &[String]) -> Vec<MentionRef> {
@@ -60,7 +60,7 @@ index 88c8417c..05d7a724 100644
          raw.iter()
              .filter_map(|jid| {
                  if jid == crate::mentions::ALL_ID {
-@@ -11970,6 +11974,8 @@ impl Worker {
+@@ -12688,6 +12692,8 @@ impl Worker {
      /// Refreshes stored quote ids and names with current mappings.
      fn polish(&self, message: &mut Message) {
          self.polish_poll(message);
@@ -69,7 +69,7 @@ index 88c8417c..05d7a724 100644
          if let Some(quoted) = message.quoted.as_mut() {
              // Patched build: a reply to a whole album shows and opens the
              // album's first picture (`Archive::quote_album`).
-@@ -15262,6 +15268,8 @@ fn recorded_mention_ids(base: &wa::Message) -> Vec<String> {
+@@ -16530,6 +16536,8 @@ fn recorded_mention_ids(base: &wa::Message) -> Vec<String> {
      if crate::mentions::flagged(context_of(base).and_then(|context| context.non_jid_mentions)) {
          crate::mentions::push_everyone_id(&mut ids);
      }
@@ -80,7 +80,7 @@ index 88c8417c..05d7a724 100644
  
 diff --git a/src/group_mentions.rs b/src/group_mentions.rs
 new file mode 100644
-index 00000000..6b41bb84
+index 0000000..6b41bb8
 --- /dev/null
 +++ b/src/group_mentions.rs
 @@ -0,0 +1,257 @@
@@ -342,10 +342,10 @@ index 00000000..6b41bb84
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 3e54e89f..b78deba6 100644
+index 2b10e55..661340c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -29,6 +29,7 @@ pub mod diagnostics;
+@@ -31,6 +31,7 @@ pub mod downloaded;
  pub mod emoji;
  pub mod geo;
  pub mod group_admin;
@@ -354,10 +354,20 @@ index 3e54e89f..b78deba6 100644
  pub mod i18n;
  pub mod image_cache;
 diff --git a/src/markup.rs b/src/markup.rs
-index 55415300..3c180655 100644
+index 25ae090..a43b30b 100644
 --- a/src/markup.rs
 +++ b/src/markup.rs
-@@ -815,9 +815,13 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
+@@ -239,8 +239,7 @@ fn prepare(ui: &egui::Ui, text: &str, mentions: &[Mention], style: &Style) -> Pr
+         let after = before + emoji::append(ui, &mut job, &mut placements, &span.text, &format);
+         if let Some(url) = span.link {
+             links.push((before..after, url));
+-        }
+-        if let Some(user) = span.mention
++        } else if let Some(user) = span.mention
+             && user != crate::mentions::ALL_USER
+         {
+             mention_ranges.push((before..after, user));
+@@ -862,9 +861,13 @@ fn link_and_mention(span: Span, mentions: &[Mention]) -> Vec<Span> {
                  && let Some((end, mention)) = mention_at(text, i, mentions)
              {
                  push_plain(&mut out, &span, &text[plain_start..i]);
@@ -365,13 +375,13 @@ index 55415300..3c180655 100644
 +                let group = &text[i + 1..end];
                  out.push(Span {
                      text: format!("@{}", mention.name),
-                     mention: true,
+                     mention: Some(mention.user.clone()),
 +                    link: crate::group_mentions::is_group(group)
 +                        .then(|| crate::group_mentions::link(group)),
                      quote: span.quote,
                      ..Default::default()
                  });
-@@ -934,7 +938,12 @@ fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usi
+@@ -981,7 +984,12 @@ fn mention_at<'m>(text: &str, at: usize, mentions: &'m [Mention]) -> Option<(usi
          return None;
      }
      let mention = mentions.iter().find(|mention| mention.user == digits)?;
@@ -385,7 +395,7 @@ index 55415300..3c180655 100644
  }
  
  /// What [`link_and_mention`] has read of the text so far. Its candidates
-@@ -1877,6 +1886,32 @@ mod tests {
+@@ -1936,6 +1944,35 @@ mod tests {
          assert!(links("abc00000000000").is_empty());
      }
  
@@ -400,7 +410,10 @@ index 55415300..3c180655 100644
 +        let text = "@120363000000000807@g.us please";
 +        assert_eq!(plain(text, &mentions), "@Car Talk please");
 +        let spans = parse(text, &mentions);
-+        let mention = spans.iter().find(|span| span.mention).expect("mention");
++        let mention = spans
++            .iter()
++            .find(|span| span.mention.is_some())
++            .expect("mention");
 +        assert_eq!(mention.text, "@Car Talk");
 +        assert_eq!(
 +            mention.link.as_deref(),

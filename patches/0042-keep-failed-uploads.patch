@@ -1,0 +1,1262 @@
+diff --git a/src/archive/sending.rs b/src/archive/sending.rs
+index d89786d..7fe9fec 100644
+--- a/src/archive/sending.rs
++++ b/src/archive/sending.rs
+@@ -56,6 +56,22 @@ impl Archive {
+         Ok(running)
+     }
+ 
++    /// ZapFastX: our messages that are not sent, by chat and id. What they
++    /// carry may be nowhere else.
++    pub fn not_sent(&self) -> Result<std::collections::HashSet<(String, String)>> {
++        let mut statement = self
++            .connection
++            .prepare("SELECT chat, id FROM messages WHERE from_me = 1 AND status IN (?1, ?2)")?;
++        let rows = statement.query_map(
++            params![
++                status_rank(Delivery::Pending),
++                status_rank(Delivery::Failed)
++            ],
++            |row| Ok((row.get(0)?, row.get(1)?)),
++        )?;
++        rows.collect()
++    }
++
+     /// Marks our messages whose send was cut off as failed, and returns how
+     /// many there were. Only for startup, while no send can be running.
+     ///
+diff --git a/src/backend.rs b/src/backend.rs
+index c39d9d3..32dc199 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -224,6 +224,8 @@ pub struct PendingFavorite {
+ #[derive(Debug)]
+ pub struct SendHold {
+     _shared: std::sync::Arc<()>,
++    /// ZapFastX: the linked session it was accepted in, as in [`SendTurn`].
++    generation: u64,
+ }
+ 
+ #[derive(Debug)]
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 321be33..456dd4d 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -16,10 +16,7 @@ use whatsapp_rust::features::message_edit::{
+     SecretEncKind, decrypt_secret_encrypted_with_fallback, extract_envelope,
+     extract_secret_encrypted,
+ };
+-use whatsapp_rust::media::{
+-    AudioOptions, DocumentOptions, ImageOptions, VideoOptions, audio_message, document_message,
+-    image_message, video_message,
+-};
++use whatsapp_rust::media::{AudioOptions, DocumentOptions, ImageOptions, VideoOptions};
+ use whatsapp_rust::pair::NATIVE_CAMERA_DEEP_LINK_PREFIX;
+ use whatsapp_rust::pair_code::PairCodeOptions;
+ use whatsapp_rust::prelude::{
+@@ -81,6 +78,9 @@ mod star_recovery;
+ mod statuses;
+ mod sticker_pace;
+ mod stickers;
++/// Patched build.
++mod upload_retry;
++use upload_retry::{audio_message, document_message, image_message, video_message};
+ mod wasa_recovery;
+ #[cfg(test)]
+ mod write_batching;
+@@ -9614,6 +9614,14 @@ impl Worker {
+                 turn,
+                 hold,
+             } => {
++                // ZapFastX: accepted before a sign-out. The account it was
++                // meant for is gone, and so must be what was kept of it.
++                if hold.generation != self.privacy_generation {
++                    if let Some(file) = row.content.media().and_then(|media| media.path.clone()) {
++                        self.drop_cached_media(&[file]);
++                    }
++                    return;
++                }
+                 self.outbound(chat, *row, raw, turn);
+                 // Archived with the note of its send by now, which a closed
+                 // window waits on from here.
+@@ -12242,6 +12250,9 @@ impl Worker {
+         let Some(jid) = Self::jid_of(&chat) else {
+             return;
+         };
++        if self.upload_again(&client, &chat, &id) {
++            return;
++        }
+         let Some((message, expiration)) = self.stored_send(&chat, &id) else {
+             self.emit(Event::Error(
+                 "This message cannot be sent again: send it as a new message".to_owned(),
+@@ -12294,6 +12305,7 @@ impl Worker {
+     fn hold(&self) -> super::SendHold {
+         super::SendHold {
+             _shared: Arc::clone(&self.send_holds),
++            generation: self.privacy_generation,
+         }
+     }
+ 
+@@ -12315,12 +12327,6 @@ impl Worker {
+             .ok()
+             .flatten()
+             .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())?;
+-        // A sticker is filed before its upload: one that never got there has
+-        // nothing its receiver could fetch.
+-        let sticker = message.base_message().sticker_message.as_option();
+-        if sticker.is_some_and(|sticker| sticker.direct_path.is_none()) {
+-            return None;
+-        }
+         let expiration = archived_expiration(&message);
+         Some((message, expiration))
+     }
+@@ -15226,7 +15232,7 @@ impl Worker {
+                 })
+                 .await
+                 .map_err(|error| error.to_string())??;
+-                let prepared = prepare_voice(&client, bytes, seconds, waveform, context).await?;
++                let prepared = prepare_voice(bytes, seconds, waveform, context);
+                 file_outbound(&client, &chat, &me, &dir, prepared, None, Vec::new()).await
+             }
+             .await;
+@@ -15393,6 +15399,10 @@ impl Worker {
+             self.settle_unsent(&chat, &row.id);
+             return;
+         }
++        // Patched build: one whose upload failed is filed as not sent.
++        let Some(row) = self.uploaded(row, &raw) else {
++            return;
++        };
+         let id = row.id.clone();
+         if let Err(error) = self.store_and_send(chat.clone(), row, raw, done) {
+             self.emit(Event::Error(error));
+@@ -17644,12 +17654,17 @@ async fn upload_media(
+     bytes: Vec<u8>,
+     media_type: MediaType,
+     uploading: Option<&Uploading>,
+-) -> Result<whatsapp_rust::upload::UploadResponse, String> {
++) -> Result<upload_retry::Uploaded, String> {
+     let Some(uploading) = uploading else {
+-        return client
+-            .upload(bytes, media_type, UploadOptions::default())
+-            .await
+-            .map_err(|error| error.to_string());
++        return upload_retry::attempts(
++            || {
++                let upload = client.upload(bytes.clone(), media_type, UploadOptions::default());
++                upload_retry::in_time(upload_retry::limit(bytes.len()), upload)
++            },
++            || false,
++        )
++        .await
++        .map(Into::into);
+     };
+     if uploading.cancelled() {
+         return Err(UPLOAD_CANCELLED.to_owned());
+@@ -17663,39 +17678,40 @@ async fn upload_media(
+     .await
+     .map_err(|error| error.to_string())?
+     .map_err(|error| error.to_string())?;
+-    let info = whatsapp_rust::wacore::upload::EncryptedMediaInfo {
+-        media_key: encrypted.media_key,
+-        file_sha256: encrypted.file_sha256,
+-        file_enc_sha256: encrypted.file_enc_sha256,
+-        file_length,
+-        streaming_sidecar: encrypted.streaming_sidecar,
+-    };
+-    let source = Counted {
+-        data: Arc::new(encrypted.data_to_upload),
+-        progress: Arc::clone(&uploading.progress),
+-        gate: uploading.gate.clone(),
+-    };
+-    client
+-        .upload_stream(source, info, media_type)
+-        .await
+-        .map_err(|error| error.to_string())
++    let data = Arc::new(encrypted.data_to_upload);
++    upload_retry::attempts(
++        || {
++            let info = whatsapp_rust::wacore::upload::EncryptedMediaInfo {
++                media_key: encrypted.media_key,
++                file_sha256: encrypted.file_sha256,
++                file_enc_sha256: encrypted.file_enc_sha256,
++                file_length,
++                streaming_sidecar: encrypted.streaming_sidecar.clone(),
++            };
++            let source = Counted {
++                data: Arc::clone(&data),
++                progress: Arc::clone(&uploading.progress),
++                gate: uploading.gate.clone(),
++            };
++            client.upload_stream(source, info, media_type)
++        },
++        || uploading.cancelled(),
++    )
++    .await
++    .map(Into::into)
+ }
+ 
+-/// Uploads a recording and builds a push-to-talk message with waveform.
+-async fn prepare_voice(
+-    client: &Client,
++/// Builds a push-to-talk message with waveform from a recording. ZapFastX: it
++/// is uploaded once it is in its chat. See `upload_retry`.
++fn prepare_voice(
+     bytes: Vec<u8>,
+     seconds: u32,
+     waveform: Vec<u8>,
+     context: Option<Box<wa::ContextInfo>>,
+-) -> Result<Prepared, String> {
++) -> Prepared {
+     let mime = "audio/ogg; codecs=opus".to_owned();
+     let size = bytes.len() as u64;
+-    let upload = client
+-        .upload(bytes.clone(), MediaType::Audio, UploadOptions::default())
+-        .await
+-        .map_err(|error| error.to_string())?;
+-    let message = audio_message(upload, {
++    let message = audio_message(upload_retry::Uploaded::Later, {
+         let mut options = AudioOptions::default()
+             .with_mimetype(mime.clone())
+             .with_duration_seconds(seconds)
+@@ -17704,7 +17720,7 @@ async fn prepare_voice(
+         options.context_info = context;
+         options
+     });
+-    Ok(Prepared {
++    Prepared {
+         message,
+         content: Content::Audio {
+             media: media(Some(&mime), Some(size), None, None),
+@@ -17716,7 +17732,7 @@ async fn prepare_voice(
+         bytes,
+         mime,
+         file_name: None,
+-    })
++    }
+ }
+ 
+ /// The mimetype an attached audio file is sent under as an audio message,
+@@ -18434,7 +18450,7 @@ pub(super) async fn file_outbound(
+     let id = client.generate_message_id().into_string();
+     let mut content = prepared.content;
+     let mut message = prepared.message;
+-    let thumbnail = if message.is_view_once() {
++    let thumbnail = if message.is_view_once() && !upload_retry::failed(&message) {
+         use crate::model::OnceMedia;
+         let once = OnceMedia::of(&content)
+             .filter(|kind| matches!(kind, OnceMedia::Photo | OnceMedia::Video))
+diff --git a/src/backend/worker/upload_retry.rs b/src/backend/worker/upload_retry.rs
+new file mode 100644
+index 0000000..9ffd432
+--- /dev/null
++++ b/src/backend/worker/upload_retry.rs
+@@ -0,0 +1,956 @@
++//! Patched build: an attachment that could not be uploaded stays in its chat
++//! as not sent, as in WhatsApp, instead of being lost with an error message.
++//!
++//! An upload that fails on the network is tried a few times first. When it
++//! still fails, the photo, voice message or file is filed like any other
++//! message of ours, from its copy in the media cache, with its caption, reply
++//! and mentions, but marked as not sent. Its body then has no address to
++//! fetch the file from, and carries why in its place as far as
++//! [`Worker::uploaded`]. Retry uploads the copy again and sends the
++//! message with the id it was filed under.
++//!
++//! A voice message is filed before its upload starts, since nothing else
++//! holds what was said while a slow upload runs.
++
++use whatsapp_rust::upload::{ClientUploadError, UploadResponse};
++
++use super::*;
++
++/// The waits before each further try of an upload that failed on the
++/// network.
++const PAUSES: [Duration; 3] = if cfg!(test) {
++    [Duration::from_millis(20); 3]
++} else {
++    [
++        Duration::from_secs(1),
++        Duration::from_secs(3),
++        Duration::from_secs(8),
++    ]
++};
++
++/// An attachment on WhatsApp's servers, or why it is not.
++pub(super) enum Uploaded {
++    Done(UploadResponse),
++    Failed(String),
++    /// It is uploaded once its message is filed.
++    Later,
++}
++
++impl Uploaded {
++    /// The upload, or why there is none if one was tried.
++    fn done(self) -> Result<UploadResponse, Option<String>> {
++        match self {
++            Self::Done(upload) => Ok(upload),
++            Self::Failed(error) => Err(Some(error)),
++            Self::Later => Err(None),
++        }
++    }
++}
++
++impl From<UploadResponse> for Uploaded {
++    fn from(upload: UploadResponse) -> Self {
++        Self::Done(upload)
++    }
++}
++
++impl From<Result<UploadResponse, String>> for Uploaded {
++    fn from(outcome: Result<UploadResponse, String>) -> Self {
++        outcome.map_or_else(Self::Failed, Self::Done)
++    }
++}
++
++/// Whether an upload that failed this way may work a moment later: the
++/// network or the server failed, rather than WhatsApp refusing the file.
++fn passing(error: &ClientUploadError) -> bool {
++    match error {
++        ClientUploadError::Http(_)
++        | ClientUploadError::Session(_)
++        | ClientUploadError::SourceIo(_)
++        | ClientUploadError::NoHosts
++        | ClientUploadError::AllHostsFailed => true,
++        ClientUploadError::Status(answer) => {
++            answer.status >= 500 || matches!(answer.status, 408 | 429)
++        }
++        _ => false,
++    }
++}
++
++/// How long one try of an upload of this many bytes may take: a minute, and
++/// as long again as a slow connection needs for it.
++pub(super) fn limit(size: usize) -> Duration {
++    Duration::from_secs(60 + size as u64 / (16 * 1024))
++}
++
++/// One try of an upload nobody can cancel, ended when it stalls: the library
++/// sets no limit of its own once the server was reached.
++pub(super) async fn in_time<T>(
++    limit: Duration,
++    upload: impl Future<Output = Result<T, ClientUploadError>>,
++) -> Result<T, ClientUploadError> {
++    tokio::time::timeout(limit, upload)
++        .await
++        .unwrap_or_else(|_| {
++            let late = std::io::Error::new(std::io::ErrorKind::TimedOut, "the upload timed out");
++            Err(ClientUploadError::SourceIo(late))
++        })
++}
++
++/// Runs `upload` until it works, it fails for good, or its tries run out,
++/// and gives what came of it. `cancelled` ends it with an error at once, also
++/// between two tries.
++pub(super) async fn attempts<T, F>(
++    mut upload: impl FnMut() -> F,
++    cancelled: impl Fn() -> bool,
++) -> Result<Result<T, String>, String>
++where
++    F: Future<Output = Result<T, ClientUploadError>>,
++{
++    let mut pauses = PAUSES.into_iter();
++    loop {
++        if cancelled() {
++            return Err(UPLOAD_CANCELLED.to_owned());
++        }
++        let error = match upload().await {
++            Ok(done) => return Ok(Ok(done)),
++            Err(error) => error,
++        };
++        if cancelled() {
++            return Err(UPLOAD_CANCELLED.to_owned());
++        }
++        let Some(pause) = pauses.next().filter(|_| passing(&error)) else {
++            return Ok(Err(error.to_string()));
++        };
++        let until = tokio::time::Instant::now() + pause;
++        while tokio::time::Instant::now() < until {
++            if cancelled() {
++                return Err(UPLOAD_CANCELLED.to_owned());
++            }
++            tokio::time::sleep(Duration::from_millis(100).min(pause)).await;
++        }
++    }
++}
++
++// The library's builders, which also build a body whose upload failed.
++
++pub(super) fn image_message(upload: impl Into<Uploaded>, options: ImageOptions) -> wa::Message {
++    let error = match upload.into().done() {
++        Ok(upload) => return whatsapp_rust::media::image_message(upload, options),
++        Err(error) => error,
++    };
++    let mut image = wa::message::ImageMessage::default();
++    image.url = error;
++    image.mimetype = options.mimetype;
++    image.jpeg_thumbnail = options.jpeg_thumbnail;
++    image.context_info = options
++        .context_info
++        .map(|context| MessageField::some(*context))
++        .unwrap_or_default();
++    let mut message = wa::Message::default();
++    message.image_message = MessageField::some(image);
++    message
++}
++
++pub(super) fn video_message(upload: impl Into<Uploaded>, options: VideoOptions) -> wa::Message {
++    let error = match upload.into().done() {
++        Ok(upload) => return whatsapp_rust::media::video_message(upload, options),
++        Err(error) => error,
++    };
++    let mut video = wa::message::VideoMessage::default();
++    video.url = error;
++    video.mimetype = options.mimetype;
++    video.jpeg_thumbnail = options.jpeg_thumbnail;
++    video.seconds = options.duration_seconds;
++    video.gif_playback = options.gif_playback;
++    video.context_info = options
++        .context_info
++        .map(|context| MessageField::some(*context))
++        .unwrap_or_default();
++    let mut message = wa::Message::default();
++    message.video_message = MessageField::some(video);
++    message
++}
++
++pub(super) fn audio_message(upload: impl Into<Uploaded>, options: AudioOptions) -> wa::Message {
++    let error = match upload.into().done() {
++        Ok(upload) => return whatsapp_rust::media::audio_message(upload, options),
++        Err(error) => error,
++    };
++    let mut audio = wa::message::AudioMessage::default();
++    audio.url = error;
++    audio.mimetype = options.mimetype;
++    audio.seconds = options.duration_seconds;
++    audio.ptt = options.ptt;
++    audio.waveform = options.waveform;
++    audio.context_info = options
++        .context_info
++        .map(|context| MessageField::some(*context))
++        .unwrap_or_default();
++    let mut message = wa::Message::default();
++    message.audio_message = MessageField::some(audio);
++    message
++}
++
++pub(super) fn document_message(
++    upload: impl Into<Uploaded>,
++    options: DocumentOptions,
++) -> wa::Message {
++    let error = match upload.into().done() {
++        Ok(upload) => return whatsapp_rust::media::document_message(upload, options),
++        Err(error) => error,
++    };
++    let mut document = wa::message::DocumentMessage::default();
++    document.url = error;
++    document.mimetype = options.mimetype;
++    document.file_name = options.file_name;
++    document.title = options.title;
++    document.page_count = options.page_count;
++    document.jpeg_thumbnail = options.jpeg_thumbnail;
++    document.context_info = options
++        .context_info
++        .map(|context| MessageField::some(*context))
++        .unwrap_or_default();
++    let mut message = wa::Message::default();
++    message.document_message = MessageField::some(document);
++    message
++}
++
++/// Runs `$body` on the attachment a message of ours carries, whichever kind
++/// it is, or gives `$none` when it carries none.
++macro_rules! on_attachment {
++    ($message:expr, $none:expr, |$part:ident, $kind:ident| $body:expr) => {{
++        let message: &mut wa::Message = $message;
++        if let Some($part) = message.image_message.as_option_mut() {
++            let $kind = MediaType::Image;
++            $body
++        } else if let Some($part) = message.video_message.as_option_mut() {
++            let $kind = MediaType::Video;
++            $body
++        } else if let Some($part) = message.audio_message.as_option_mut() {
++            let $kind = MediaType::Audio;
++            $body
++        } else if let Some($part) = message.document_message.as_option_mut() {
++            let $kind = MediaType::Document;
++            $body
++        } else if let Some($part) = message.sticker_message.as_option_mut() {
++            let $kind = MediaType::Sticker;
++            $body
++        } else {
++            $none
++        }
++    }};
++}
++
++/// What an attachment that never reached WhatsApp's servers is uploaded as;
++/// `None` for one that did, and for a message without one.
++fn awaits_upload(message: &mut wa::Message) -> Option<MediaType> {
++    on_attachment!(message, None, |part, kind| part
++        .direct_path
++        .is_none()
++        .then_some(kind))
++}
++
++/// Takes the reason an attachment's upload failed out of its body.
++fn failure(message: &mut wa::Message) -> Option<String> {
++    on_attachment!(message, None, |part, _kind| if part.direct_path.is_none() {
++        part.url.take()
++    } else {
++        None
++    })
++}
++
++/// Whether the attachment's upload failed.
++pub(super) fn failed(message: &wa::Message) -> bool {
++    failure(&mut message.clone()).is_some()
++}
++
++/// Gives the body what its receivers fetch and open the file with, or why
++/// there is still nothing to fetch.
++fn settle(message: &mut wa::Message, uploaded: Uploaded) {
++    let upload = match uploaded.done() {
++        Ok(upload) => upload,
++        Err(error) => {
++            on_attachment!(message, (), |part, _kind| part.url = error);
++            return;
++        }
++    };
++    let sidecar = upload.streaming_sidecar.clone();
++    on_attachment!(message, (), |part, _kind| {
++        part.url = Some(upload.url);
++        part.direct_path = Some(upload.direct_path);
++        part.media_key = Some(upload.media_key.as_bytes().to_vec());
++        part.file_sha256 = Some(upload.file_sha256.as_bytes().to_vec());
++        part.file_enc_sha256 = Some(upload.file_enc_sha256.as_bytes().to_vec());
++        part.file_length = Some(upload.file_length);
++        part.media_key_timestamp = Some(upload.media_key_timestamp);
++    });
++    if let Some(video) = message.video_message.as_option_mut() {
++        video.streaming_sidecar = sidecar;
++    } else if let Some(audio) = message.audio_message.as_option_mut() {
++        audio.streaming_sidecar = sidecar;
++    }
++    wrap_view_once(message);
++}
++
++/// Puts a view-once video that was uploaded in the wrapper `file_outbound`
++/// gives one whose first upload works. Until then it stays out of it, where
++/// the rest here finds the body.
++fn wrap_view_once(message: &mut wa::Message) {
++    if message.is_view_once() && message.video_message.is_set() {
++        *message = view_once_wrapped(std::mem::take(message));
++    }
++}
++
++impl Worker {
++    /// An attachment's row, ready to be sent. One whose upload failed is
++    /// filed as not sent instead, and says why, and a voice message that is
++    /// not uploaded yet is filed and uploaded.
++    pub(super) fn uploaded(&mut self, mut row: Message, raw: &[u8]) -> Option<Message> {
++        let Ok(mut message) = wa::Message::decode_from_slice(raw) else {
++            return Some(row);
++        };
++        let Some(error) = failure(&mut message) else {
++            let voice = matches!(
++                row.content,
++                Content::Audio {
++                    voice_note: true,
++                    ..
++                }
++            );
++            if let Some(kind) = awaits_upload(&mut message).filter(|_| voice) {
++                self.file_then_upload(row, message, kind);
++                return None;
++            }
++            self.settle_view_once(&mut row, &message);
++            return Some(row);
++        };
++        let (chat, id) = (row.chat.clone(), row.id.clone());
++        row.status = Delivery::Failed;
++        if message.is_view_once() {
++            row.thumbnail = None;
++        }
++        self.awaiting_ack.remove(&id);
++        let filed = self.store_message(row, Some(message.encode_to_vec()), None);
++        if filed {
++            let _ = self.archive.sending_finished(&chat, &id);
++            self.emit_message(&chat, &id);
++            self.emit_chat(&chat);
++        }
++        self.emit(Event::Error(
++            crate::i18n::gettext(self.locale, "Message not sent: {error}")
++                .replace("{error}", &failure_text(self.locale, &error)),
++        ));
++        None
++    }
++
++    /// Uploads an attachment that never reached WhatsApp's servers again,
++    /// from its copy in the media cache, and sends its message. False for
++    /// any other message, which is sent again as it was stored.
++    pub(super) fn upload_again(&mut self, client: &Arc<Client>, chat: &str, id: &str) -> bool {
++        let Ok(Some(row)) = self.archive.message(chat, id) else {
++            return false;
++        };
++        let Some(mut message) = self
++            .archive
++            .raw(chat, id)
++            .ok()
++            .flatten()
++            .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
++        else {
++            return false;
++        };
++        let Some(kind) = awaits_upload(&mut message) else {
++            return false;
++        };
++        let file = row
++            .content
++            .media()
++            .and_then(|media| media.path.clone())
++            .filter(|path| path.is_file());
++        // A sticker's sound was never filed with it.
++        let sound = matches!(row.content, Content::Sticker { audio: Some(_), .. });
++        let Some(file) = file.filter(|_| !sound) else {
++            self.emit(Event::Error(
++                "This message cannot be sent again: send it as a new message".to_owned(),
++            ));
++            return true;
++        };
++        match self.archive.retry_send(chat, id) {
++            Ok(true) => {}
++            // Sent or removed meanwhile: there is nothing to retry.
++            Ok(false) => return true,
++            Err(error) => {
++                log::warn!("could not ready an attachment to send again: {error}");
++                return true;
++            }
++        }
++        self.emit_message(chat, id);
++        self.emit_chat(chat);
++        self.upload_filed(client, row, message, kind, file);
++        true
++    }
++
++    /// Files a message of ours as on its way, then uploads its attachment.
++    fn file_then_upload(&mut self, row: Message, message: wa::Message, kind: MediaType) {
++        let (chat, id) = (row.chat.clone(), row.id.clone());
++        let file = row.content.media().and_then(|media| media.path.clone());
++        let filed = self.store_message(row.clone(), Some(message.encode_to_vec()), None);
++        match (self.client.clone(), file) {
++            (Some(client), Some(file)) if filed => {
++                self.upload_filed(&client, row, message, kind, file);
++            }
++            _ => {
++                self.not_sent(&chat, &id);
++                self.awaiting_ack.remove(&id);
++                let reason = if filed {
++                    crate::i18n::gettext(self.locale, "Not connected to WhatsApp")
++                } else {
++                    crate::i18n::gettext(
++                        self.locale,
++                        "Could not save the message, so it was not sent",
++                    )
++                };
++                self.say_not_sent(&reason);
++            }
++        }
++    }
++
++    /// Uploads the attachment of a message that is in its chat, and hands it
++    /// back to be sent.
++    fn upload_filed(
++        &mut self,
++        client: &Arc<Client>,
++        row: Message,
++        mut message: wa::Message,
++        kind: MediaType,
++        file: PathBuf,
++    ) {
++        let client = client.clone();
++        let commands = self.commands.clone();
++        let hold = self.hold();
++        // A voice message shows no upload, and waits for no other attachment,
++        // as if it had been uploaded before it was filed.
++        let shown = !matches!(
++            row.content,
++            Content::Audio {
++                voice_note: true,
++                ..
++            }
++        );
++        let uploading = shown.then(|| {
++            Uploading::new(
++                self.events.clone(),
++                self.waker.clone(),
++                // Not the turn's: cancelled, the message is not sent again
++                // but keeps its bubble.
++                UploadGate::default(),
++                row.chat.clone(),
++                row.content.document_name().unwrap_or_default().to_owned(),
++            )
++        });
++        let (previous, turn) = if shown {
++            let (previous, turn) = self.send_turn(&row.chat);
++            (previous, Some(turn))
++        } else {
++            (None, None)
++        };
++        tokio::spawn(async move {
++            let uploaded = match tokio::fs::read(&file).await {
++                Ok(bytes) => upload_media(&client, bytes, kind, uploading.as_ref()).await,
++                Err(error) => Err(error.to_string()),
++            };
++            drop(uploading);
++            settle(&mut message, uploaded.unwrap_or_else(Uploaded::Failed));
++            if let Some(previous) = previous {
++                let _ = previous.await;
++            }
++            let _ = commands.send(Command::Outbound {
++                chat: row.chat.clone(),
++                raw: message.encode_to_vec(),
++                row: Box::new(Message {
++                    status: Delivery::Pending,
++                    ..row
++                }),
++                turn,
++                hold,
++            });
++        });
++    }
++
++    /// A view-once photo or video is not kept once it is sent. One whose
++    /// upload failed was, so that it could be sent again.
++    fn settle_view_once(&self, row: &mut Message, message: &wa::Message) {
++        let Some(once) = crate::model::OnceMedia::of(&row.content) else {
++            return;
++        };
++        if self.client.is_none() || !message.is_view_once() {
++            return;
++        }
++        let kept = row.content.media().and_then(|media| media.path.clone());
++        row.content = Content::PhoneOnly {
++            view_once: true,
++            live_location: false,
++            once: Some(once),
++        };
++        row.thumbnail = None;
++        if let Some(kept) = kept {
++            self.drop_cached_media(&[kept]);
++        }
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::receipt_tests::{PEER, worker};
++    use super::super::tests::offline_client;
++    use super::*;
++
++    fn stored(worker: &Worker, id: &str) -> (Message, wa::Message) {
++        let row = worker.archive.message(PEER, id).unwrap().expect("kept");
++        let raw = worker.archive.raw(PEER, id).unwrap().expect("its body");
++        (row, wa::Message::decode_from_slice(&raw).unwrap())
++    }
++
++    /// The next attachment handed to the worker, filed or sent by it.
++    async fn deliver(worker: &mut Worker, inbox: &mut mpsc::UnboundedReceiver<Command>) {
++        loop {
++            let command = tokio::time::timeout(Duration::from_secs(20), inbox.recv())
++                .await
++                .expect("in time")
++                .expect("open");
++            let done = matches!(command, Command::Outbound { .. });
++            worker.handle_command(command).await;
++            if done {
++                return;
++            }
++        }
++    }
++
++    fn picture() -> (u32, u32, Vec<u8>) {
++        (8, 6, [200, 40, 40, 255].repeat(48))
++    }
++
++    fn errors(events: &std::sync::mpsc::Receiver<Event>) -> Vec<String> {
++        events
++            .try_iter()
++            .filter_map(|event| match event {
++                Event::Error(error) => Some(error),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn a_passing_failure_is_tried_again_and_a_refusal_is_not() {
++        let answered =
++            |status| ClientUploadError::Status(whatsapp_rust::http::HttpStatusError { status });
++        let refused = || answered(413);
++        let busy = || answered(503);
++        for (error, tries) in [
++            (&(|| ClientUploadError::NoHosts) as &dyn Fn() -> _, 4),
++            (&busy, 4),
++            (&refused, 1),
++        ] {
++            let mut tried = 0;
++            let outcome = attempts(
++                || {
++                    tried += 1;
++                    std::future::ready(Err::<(), _>(error()))
++                },
++                || false,
++            )
++            .await;
++            assert!(matches!(outcome, Ok(Err(_))));
++            assert_eq!(tried, tries, "{}", error());
++        }
++        let mut tried = 0;
++        let outcome = attempts(
++            || {
++                tried += 1;
++                std::future::ready(if tried < 3 {
++                    Err(ClientUploadError::AllHostsFailed)
++                } else {
++                    Ok("there")
++                })
++            },
++            || false,
++        )
++        .await;
++        assert_eq!((outcome, tried), (Ok(Ok("there")), 3));
++    }
++
++    #[tokio::test]
++    async fn an_upload_that_stalls_ends_and_is_tried_again() {
++        assert_eq!(limit(160 * 1024).as_secs(), 70);
++        let stalled = std::future::pending::<Result<(), ClientUploadError>>();
++        let error = in_time(Duration::from_millis(10), stalled)
++            .await
++            .unwrap_err();
++        assert!(passing(&error), "{error}");
++    }
++
++    /// Deleted while it uploaded: nothing of it waits for an answer.
++    #[tokio::test]
++    async fn a_voice_message_deleted_during_its_upload_is_forgotten() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, mut inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        worker.client = Some(client.clone());
++        let dir = worker.dirs.media_cache_dir();
++        let me = worker.me();
++        let voice = prepare_voice(b"synthetic clip".to_vec(), 4, vec![1], None);
++        let (row, raw) = file_outbound(&client, PEER, &me, &dir, voice, None, Vec::new())
++            .await
++            .unwrap();
++        let id = row.id.clone();
++        worker.outbound(PEER.into(), row, raw, None);
++        assert!(worker.awaiting_ack.contains_key(&id));
++        worker.archive.delete_message(PEER, &id).unwrap();
++        deliver(&mut worker, &mut inbox).await;
++        assert!(worker.archive.message(PEER, &id).unwrap().is_none());
++        assert!(worker.awaiting_ack.is_empty());
++        assert!(errors(&events).is_empty());
++    }
++
++    #[tokio::test]
++    async fn a_cancel_ends_the_tries() {
++        let cancelled = std::cell::Cell::new(false);
++        let mut tried = 0;
++        let outcome = attempts(
++            || {
++                tried += 1;
++                cancelled.set(true);
++                std::future::ready(Err::<(), _>(ClientUploadError::NoHosts))
++            },
++            || cancelled.get(),
++        )
++        .await;
++        assert_eq!((outcome, tried), (Err(UPLOAD_CANCELLED.to_owned()), 1));
++    }
++
++    /// The whole way of a voice reply and of a captioned picture with no
++    /// connection: kept as not sent, still there after a restart, and again
++    /// after a retry that fails too.
++    #[tokio::test]
++    async fn an_attachment_whose_upload_failed_stays_in_its_chat() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, mut inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        worker.client = Some(client.clone());
++        let dir = worker.dirs.media_cache_dir();
++        let me = worker.me();
++        let mut context = wa::ContextInfo::default();
++        context.stanza_id = Some("asked".into());
++
++        let voice = prepare_voice(
++            b"synthetic clip".to_vec(),
++            4,
++            vec![1, 2, 3],
++            Some(Box::new(context)),
++        );
++        let (width, height, rgba) = picture();
++        let image = image::RgbaImage::from_raw(width, height, rgba).unwrap();
++        let photo = InlinePhoto::from_pixels(&image::DynamicImage::ImageRgba8(image)).unwrap();
++        let photo = prepare_photo(&client, photo, None).await.expect("kept");
++        for (prepared, caption, bytes) in [
++            (voice, None, b"synthetic clip".to_vec()),
++            (photo, Some("Look"), Vec::new()),
++        ] {
++            let later = !failed(&prepared.message);
++            let caption = caption.map(str::to_owned);
++            let (row, raw) = file_outbound(
++                &client,
++                PEER,
++                &me,
++                &dir,
++                prepared,
++                caption.clone(),
++                Vec::new(),
++            )
++            .await
++            .unwrap();
++            let id = row.id.clone();
++            let hold = worker.hold();
++            worker
++                .handle_command(Command::Outbound {
++                    chat: PEER.into(),
++                    row: Box::new(row),
++                    raw,
++                    turn: None,
++                    hold,
++                })
++                .await;
++
++            if later {
++                // In its chat, with a copy, before any of it went up.
++                let (row, _) = stored(&worker, &id);
++                assert_eq!(row.status, Delivery::Pending);
++                assert!(row.content.media().unwrap().path.is_some());
++                assert!(worker.archive.sends_running().unwrap());
++                assert!(errors(&events).is_empty());
++                deliver(&mut worker, &mut inbox).await;
++            }
++
++            for again in [false, true] {
++                if again {
++                    while events.try_recv().is_ok() {}
++                    assert!(worker.upload_again(&client, PEER, &id));
++                    let (row, _) = stored(&worker, &id);
++                    assert_eq!(row.status, Delivery::Pending, "on its way");
++                    assert!(worker.archive.sends_running().unwrap());
++                    deliver(&mut worker, &mut inbox).await;
++                }
++                let (row, message) = stored(&worker, &id);
++                assert_eq!(row.status, Delivery::Failed);
++                assert!(!worker.archive.sends_running().unwrap());
++                assert_eq!(worker.archive.fail_cut_off_sends().unwrap(), 0);
++                let path = row.content.media().unwrap().path.clone().expect("a copy");
++                let copy = std::fs::read(path).unwrap();
++                assert!(!copy.is_empty() && (bytes.is_empty() || copy == bytes));
++                let kept = match &row.content {
++                    Content::Image { caption, .. } => caption.clone(),
++                    _ => None,
++                };
++                assert_eq!(kept, caption);
++                let base = message.base_message();
++                if let Some(audio) = base.audio_message.as_option() {
++                    assert_eq!(audio.waveform.as_deref(), Some(&[1, 2, 3][..]));
++                    assert_eq!((audio.seconds, audio.ptt), (Some(4), Some(true)));
++                    let quoted = audio.context_info.as_option().unwrap();
++                    assert_eq!(quoted.stanza_id.as_deref(), Some("asked"));
++                    assert_eq!((&audio.url, &audio.direct_path), (&None, &None));
++                } else {
++                    let image = base.image_message.as_option().unwrap();
++                    assert_eq!((image.width, image.height), (Some(width), Some(height)));
++                    assert_eq!(image.caption, caption);
++                    assert_eq!((&image.url, &image.direct_path), (&None, &None));
++                    assert!(image.jpeg_thumbnail.is_some());
++                }
++                let errors = errors(&events);
++                assert_eq!(errors.len(), 1, "{errors:?}");
++                assert!(errors[0].starts_with("Message not sent: "), "{errors:?}");
++            }
++        }
++    }
++
++    /// Accepted for one account and done only after it signed out: nothing
++    /// of it is filed for the next one, or left in the cache.
++    #[tokio::test]
++    async fn an_attachment_does_not_outlive_its_account() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, _inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        worker.client = Some(client.clone());
++        let dir = worker.dirs.media_cache_dir();
++        let me = worker.me();
++        let hold = worker.hold();
++        worker.privacy_generation += 1;
++        let voice = prepare_voice(b"synthetic clip".to_vec(), 4, vec![1], None);
++        let (row, raw) = file_outbound(&client, PEER, &me, &dir, voice, None, Vec::new())
++            .await
++            .unwrap();
++        let path = row.content.media().unwrap().path.clone().unwrap();
++        assert!(path.is_file());
++        let id = row.id.clone();
++        worker
++            .handle_command(Command::Outbound {
++                chat: PEER.into(),
++                row: Box::new(row),
++                raw,
++                turn: None,
++                hold,
++            })
++            .await;
++        assert!(worker.archive.message(PEER, &id).unwrap().is_none());
++        assert!(!path.exists());
++        assert!(errors(&events).is_empty());
++    }
++
++    /// Clearing the cache leaves what was not sent: it is the only copy.
++    #[tokio::test]
++    async fn a_clean_up_keeps_what_was_not_sent() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let dir = worker.dirs.media_cache_dir();
++        std::fs::create_dir_all(&dir).unwrap();
++        for (id, status) in [
++            ("failed", Delivery::Failed),
++            ("pending", Delivery::Pending),
++            ("sent", Delivery::Sent),
++        ] {
++            let path = dir.join(id);
++            std::fs::write(&path, b"synthetic").unwrap();
++            let row = Message {
++                status,
++                content: Content::Audio {
++                    media: media(Some(&"audio/ogg".to_owned()), None, None, None),
++                    seconds: Some(1),
++                    voice_note: true,
++                    waveform: Vec::new(),
++                },
++                ..super::super::receipt_tests::own_message(id, 1)
++            };
++            worker.store_message(row, None, None);
++            worker.archive.set_media_path(PEER, id, &path).unwrap();
++        }
++        let keep = crate::media_cleanup::protected(&worker.archive);
++        crate::media_cleanup::clear_except(&dir, &keep).unwrap();
++        for (id, kept) in [("failed", true), ("pending", true), ("sent", false)] {
++            assert_eq!(dir.join(id).exists(), kept, "{id}");
++        }
++    }
++
++    /// A view-once photo keeps its picture only while it is not sent.
++    #[tokio::test]
++    async fn a_view_once_photo_is_dropped_once_it_is_sent() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        worker.client = Some(client.clone());
++        let dir = worker.dirs.media_cache_dir();
++        let me = worker.me();
++        let (width, height, rgba) = picture();
++        let image = image::RgbaImage::from_raw(width, height, rgba).unwrap();
++        let photo = InlinePhoto::from_pixels(&image::DynamicImage::ImageRgba8(image)).unwrap();
++        let mut prepared = prepare_photo(&client, photo, None).await.unwrap();
++        mark_view_once(&mut prepared).unwrap();
++        let (row, raw) = file_outbound(&client, PEER, &me, &dir, prepared, None, Vec::new())
++            .await
++            .unwrap();
++        let id = row.id.clone();
++        worker.outbound(PEER.into(), row, raw, None);
++        let (row, mut message) = stored(&worker, &id);
++        assert_eq!(row.status, Delivery::Failed);
++        assert_eq!(row.thumbnail, None, "no small copy is archived");
++        let path = row.content.media().unwrap().path.clone().unwrap();
++        assert!(path.is_file() && message.is_view_once());
++
++        // What a retry that works hands over.
++        let image = message.image_message.as_option_mut().unwrap();
++        image.direct_path = Some("/v/synthetic".into());
++        assert!(worker.archive.retry_send(PEER, &id).unwrap());
++        let row = Message {
++            status: Delivery::Pending,
++            ..row
++        };
++        worker.outbound(PEER.into(), row, message.encode_to_vec(), None);
++        let (row, message) = stored(&worker, &id);
++        assert_eq!(row.status, Delivery::Pending);
++        assert_eq!(
++            row.content,
++            Content::PhoneOnly {
++                view_once: true,
++                live_location: false,
++                once: Some(crate::model::OnceMedia::Photo),
++            }
++        );
++        assert!(!path.exists());
++        let image = message.image_message.as_option().unwrap();
++        assert_eq!(image.jpeg_thumbnail, None);
++    }
++
++    /// A view-once video whose upload failed is kept as it is, and goes out
++    /// in the phone's wrapper, and out of the cache, once a retry works.
++    #[tokio::test]
++    async fn a_view_once_video_is_wrapped_and_dropped_once_it_is_sent() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        worker.client = Some(client.clone());
++        let dir = worker.dirs.media_cache_dir();
++        let me = worker.me();
++        let mut options = VideoOptions::default();
++        options.mimetype = Some("video/mp4".into());
++        options.jpeg_thumbnail = Some(vec![1, 2, 3]);
++        let mut prepared = Prepared {
++            message: video_message(Uploaded::Failed("no network".into()), options),
++            content: Content::Video {
++                caption: None,
++                media: media(Some(&"video/mp4".to_owned()), Some(4), Some(1), Some(1)),
++                seconds: None,
++                gif: false,
++                note: false,
++            },
++            thumbnail: Some(vec![1, 2, 3]),
++            bytes: vec![1, 2, 3, 4],
++            mime: "video/mp4".into(),
++            file_name: Some("clip.mp4".into()),
++        };
++        mark_view_once(&mut prepared).unwrap();
++        let caption = Some("Caption".to_owned());
++        let (row, raw) = file_outbound(&client, PEER, &me, &dir, prepared, caption, Vec::new())
++            .await
++            .unwrap();
++        let id = row.id.clone();
++        worker.outbound(PEER.into(), row, raw, None);
++        let (row, mut message) = stored(&worker, &id);
++        assert_eq!(row.status, Delivery::Failed);
++        assert_eq!(row.thumbnail, None, "no small copy is archived");
++        let path = row.content.media().unwrap().path.clone().unwrap();
++        assert!(path.is_file() && message.is_view_once());
++        assert_eq!(awaits_upload(&mut message), Some(MediaType::Video));
++
++        // What a retry that works hands over.
++        let video = message.video_message.as_option_mut().unwrap();
++        video.direct_path = Some("/v/synthetic".into());
++        wrap_view_once(&mut message);
++        assert!(!message.video_message.is_set());
++        assert!(worker.archive.retry_send(PEER, &id).unwrap());
++        let row = Message {
++            status: Delivery::Pending,
++            ..row
++        };
++        worker.outbound(PEER.into(), row, message.encode_to_vec(), None);
++        let (row, message) = stored(&worker, &id);
++        assert_eq!(row.status, Delivery::Pending);
++        assert_eq!(
++            row.content,
++            Content::PhoneOnly {
++                view_once: true,
++                live_location: false,
++                once: Some(crate::model::OnceMedia::Video),
++            }
++        );
++        assert!(!path.exists());
++        let inner = message
++            .view_once_message_v2
++            .as_option()
++            .and_then(|wrapper| wrapper.message.as_option())
++            .expect("the phone's view-once wrapper");
++        let video = inner.video_message.as_option().unwrap();
++        assert_eq!(video.view_once, Some(true));
++        assert_eq!(video.caption.as_deref(), Some("Caption"));
++    }
++
++    #[tokio::test]
++    async fn only_an_attachment_that_never_went_up_is_uploaded_again() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, _inbox, _wa) = worker();
++        let client = offline_client(&directory).await;
++        let row = |id: &str, content| Message {
++            status: Delivery::Failed,
++            content,
++            ..super::super::receipt_tests::own_message(id, 1)
++        };
++        let text = wa::Message::text("hi").encode_to_vec();
++        worker.store_message(row("text", Content::text("hi")), Some(text), None);
++        assert!(!worker.upload_again(&client, PEER, "text"));
++        assert!(!worker.upload_again(&client, PEER, "unknown"));
++
++        // Its copy is gone from the cache: nothing is left to upload.
++        let photo = Content::Image {
++            caption: None,
++            media: media(Some(&"image/jpeg".to_owned()), None, None, None),
++            motion: None,
++        };
++        let mut message = image_message(Uploaded::Failed("why".into()), ImageOptions::default());
++        assert_eq!(failure(&mut message).as_deref(), Some("why"));
++        assert_eq!(awaits_upload(&mut message), Some(MediaType::Image));
++        worker.store_message(row("gone", photo), Some(message.encode_to_vec()), None);
++        while events.try_recv().is_ok() {}
++        assert!(worker.upload_again(&client, PEER, "gone"));
++        assert_eq!(stored(&worker, "gone").0.status, Delivery::Failed);
++        assert_eq!(errors(&events).len(), 1);
++        let image = message.image_message.as_option_mut().unwrap();
++        image.direct_path = Some("/v/synthetic".into());
++        assert_eq!(awaits_upload(&mut message), None);
++    }
++}
+diff --git a/src/media_cleanup.rs b/src/media_cleanup.rs
+index 5af1026..d85c6e3 100644
+--- a/src/media_cleanup.rs
++++ b/src/media_cleanup.rs
+@@ -6,8 +6,9 @@
+ //! ago, and forgets their paths so they download again when scrolled to.
+ //! Only files inside the account's media cache are touched, never a download
+ //! folder the reader chose, and never media [`crate::kept_revokes`] holds:
+-//! its sender deleted it, so it could not be downloaded again. The Clear
+-//! button in Settings keeps that media too.
++//! its sender deleted it, so it could not be downloaded again. Nor what we
++//! have not sent yet, which Retry uploads from there. The Clear button in
++//! Settings keeps that media too.
+ 
+ use std::collections::{HashMap, HashSet};
+ use std::io;
+@@ -60,9 +61,14 @@ pub fn sweep(archive: &Archive, dir: &Path) {
+     let Some(cutoff) = SystemTime::now().checked_sub(MAX_AGE) else {
+         return;
+     };
++    // Cleaned up another day, when these can be told apart.
++    let Ok(unsent) = archive.not_sent() else {
++        return;
++    };
+     let mut removed = 0;
+     for (chat, id, path) in rows {
+-        if crate::kept_revokes::contains(&chat, &id) {
++        if crate::kept_revokes::contains(&chat, &id) || unsent.contains(&(chat.clone(), id.clone()))
++        {
+             continue;
+         }
+         let Ok(path) = std::fs::canonicalize(&path) else {
+@@ -84,13 +90,17 @@ pub fn sweep(archive: &Archive, dir: &Path) {
+     }
+ }
+ 
+-/// Media files of messages deleted for everyone, which Clear must keep.
++/// Media files of messages deleted for everyone and of ours that were not
++/// sent, which Clear must keep: there is no other copy of them.
+ pub fn protected(archive: &Archive) -> HashSet<PathBuf> {
++    let unsent = archive.not_sent().unwrap_or_default();
+     archive
+         .media_paths()
+         .unwrap_or_default()
+         .into_iter()
+-        .filter(|(chat, id, _)| crate::kept_revokes::contains(chat, id))
++        .filter(|(chat, id, _)| {
++            crate::kept_revokes::contains(chat, id) || unsent.contains(&(chat.clone(), id.clone()))
++        })
+         .filter_map(|(_, _, path)| std::fs::canonicalize(path).ok())
+         .collect()
+ }

@@ -1,16 +1,16 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index d0636b9a..ffb3cfa1 100644
+index a350ef3..ea144a4 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1490,6 +1490,7 @@ pub async fn run(
+@@ -1582,6 +1582,7 @@ pub async fn run(
          forward_queue: None,
      };
      worker.load_state();
 +    crate::kept_revokes::load(&worker.archive);
      worker.backfill();
+     worker.backfill_group_invites();
      worker.backfill_wrapped_stickers();
-     worker.backfill_extended_polls();
-@@ -6163,6 +6164,13 @@ impl Worker {
+@@ -6589,6 +6590,13 @@ impl Worker {
              match protocol.r#type {
                  Some(Type::REVOKE) => {
                      let old = self.archive.message(&chat, &target).ok().flatten();
@@ -21,10 +21,10 @@ index d0636b9a..ffb3cfa1 100644
 +                        self.emit_message(&chat, &target);
 +                        return;
 +                    }
-                     // A late answer to an edit sent from here must not
-                     // replace what the phone did since.
+                     // A late answer to an edit or a delete for everyone sent
+                     // from here must not replace what the phone did since.
                      self.edits.remove(&(chat.clone(), target.clone()));
-@@ -7778,6 +7786,12 @@ impl Worker {
+@@ -8228,6 +8236,12 @@ impl Worker {
                  );
              }
              for revoked in chat.revoked {
@@ -39,7 +39,7 @@ index d0636b9a..ffb3cfa1 100644
                      .message(&id, &revoked)
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
 new file mode 100644
-index 00000000..9be23bf7
+index 0000000..9be23bf
 --- /dev/null
 +++ b/src/kept_revokes.rs
 @@ -0,0 +1,68 @@
@@ -112,22 +112,22 @@ index 00000000..9be23bf7
 +        .contains(&line(chat, id))
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 5387a4ab..f9baef0d 100644
+index 46f84f4..73c39e3 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -33,6 +33,7 @@ pub mod i18n;
- pub mod image_cache;
+@@ -36,6 +36,7 @@ pub mod image_cache;
  pub mod image_preview;
  pub mod ime;
+ pub mod keep_awake;
 +pub mod kept_revokes;
  pub mod lottie;
  #[cfg(target_os = "macos")]
  pub mod macos;
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index e6050b3f..680411aa 100644
+index c01dec0..dca19ee 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -7172,6 +7172,18 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
+@@ -7690,6 +7690,18 @@ fn clock_width(ui: &egui::Ui, message: &Message) -> f32 {
          .x
  }
  
@@ -146,20 +146,20 @@ index e6050b3f..680411aa 100644
  /// Width of the message footer, including the room its marks take.
  fn footer_width(
      ui: &egui::Ui,
-@@ -7182,10 +7194,10 @@ fn footer_width(
+@@ -7700,10 +7712,10 @@ fn footer_width(
  ) -> f32 {
      let font = theme::regular(11.0);
      let time = clock_width(ui, message);
 -    let edited = if message.edited {
 +    let edited = if let Some(note) = footer_note(message) {
          ui.painter()
-             .layout_no_wrap(
+             .bidi_layout_no_wrap(
 -                crate::i18n::gettext(locale, "edited").into_owned(),
 +                crate::i18n::gettext(locale, note).into_owned(),
                  font,
                  Color32::WHITE,
              )
-@@ -7445,11 +7457,17 @@ fn footer(
+@@ -7965,11 +7977,17 @@ fn footer(
          font.clone(),
          palette.secondary,
      );
@@ -171,7 +171,7 @@ index e6050b3f..680411aa 100644
 +        } else {
 +            palette.danger
 +        };
-         ui.painter().layout_no_wrap(
+         ui.painter().bidi_layout_no_wrap(
 -            crate::i18n::gettext(view.locale, "edited").into_owned(),
 +            crate::i18n::gettext(view.locale, note).into_owned(),
              font,

@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 734b8d5e..4897f430 100644
+index f1c9194..6da8ead 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -11868,8 +11868,11 @@ impl App {
+@@ -13326,8 +13326,11 @@ impl App {
      /// Tells the backend whether the person is looking at the app, so the
      /// phone keeps its notifications while they are not.
      fn report_presence(&mut self) {
@@ -17,10 +17,10 @@ index 734b8d5e..4897f430 100644
          for (index, account) in self.accounts.iter_mut().enumerate() {
              let online = looking && index == active;
 diff --git a/src/settings.rs b/src/settings.rs
-index 1483cd67..c3d3959f 100644
+index 4e2f54b..1b8d71a 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -615,6 +615,8 @@ pub struct Settings {
+@@ -641,6 +641,8 @@ pub struct Settings {
      pub devices: DevicePreferences,
      /// Local screen privacy. Off by default.
      pub screen_privacy: ScreenPrivacy,
@@ -29,7 +29,7 @@ index 1483cd67..c3d3959f 100644
  }
  
  /// The devices picked in Settings, each by the system's own id for it
-@@ -788,6 +790,7 @@ impl Default for Settings {
+@@ -818,6 +820,7 @@ impl Default for Settings {
              window_maximized: false,
              devices: DevicePreferences::default(),
              screen_privacy: ScreenPrivacy::default(),
@@ -38,10 +38,10 @@ index 1483cd67..c3d3959f 100644
      }
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index cfa43e19..01d4f303 100644
+index 7a55f6e..90a16df 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -645,6 +645,12 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -720,6 +720,12 @@ fn sections(app: &App) -> Vec<Section> {
          "",
          |settings| &mut settings.send_typing,
      );
@@ -52,5 +52,5 @@ index cfa43e19..01d4f303 100644
 +        |settings| &mut settings.ghost_mode,
 +    );
      app_lock_rows(app, &mut privacy);
-     privacy.row(
-         translated(locale, "Blocked contacts"),
+     // Before linking there is no account to block contacts on, name or
+     // unlink; the linking screen itself switches and removes accounts.

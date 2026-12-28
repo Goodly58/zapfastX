@@ -1,5 +1,5 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 05d7a724..b2cba2b4 100644
+index d484292..1a7e4bb 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -52,6 +52,8 @@ mod device_store;
@@ -11,7 +11,7 @@ index 05d7a724..b2cba2b4 100644
  use early_events::WaitingReaction;
  mod favorite_chats;
  mod group_admin;
-@@ -12258,6 +12260,11 @@ impl Worker {
+@@ -12968,6 +12970,11 @@ impl Worker {
          };
          let dir = self.download_dir(&chat);
          let cache = self.dirs.media_cache_dir();
@@ -23,7 +23,7 @@ index 05d7a724..b2cba2b4 100644
          // In the reader's own folder a document keeps the name it was sent
          // with (#363); the cache keeps names unique by message.
          let own_folder = dir != self.dirs.media_cache_dir();
-@@ -12276,24 +12283,19 @@ impl Worker {
+@@ -12986,24 +12993,19 @@ impl Worker {
              )
          });
          tokio::spawn(async move {
@@ -55,7 +55,7 @@ index 05d7a724..b2cba2b4 100644
              let result = with_attachment_deadline(deadline, async {
                  match fetch_attachment(
                      &client,
-@@ -16836,10 +16838,12 @@ pub(super) async fn file_outbound(
+@@ -18295,10 +18297,12 @@ pub(super) async fn file_outbound(
          };
          None
      } else {
@@ -73,7 +73,7 @@ index 05d7a724..b2cba2b4 100644
          );
 diff --git a/src/backend/worker/file_names.rs b/src/backend/worker/file_names.rs
 new file mode 100644
-index 00000000..d6ef1eae
+index 0000000..d6ef1ea
 --- /dev/null
 +++ b/src/backend/worker/file_names.rs
 @@ -0,0 +1,256 @@
@@ -333,79 +333,3 @@ index 00000000..d6ef1eae
 +        );
 +    }
 +}
-diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index fd94acde..52ac356e 100644
---- a/src/ui/conversation.rs
-+++ b/src/ui/conversation.rs
-@@ -13487,14 +13487,40 @@ fn selection_bar(app: &mut App, ui: &mut egui::Ui, chat: &str, selected: &[Strin
- fn attachment_name(content: &Content, path: &Path) -> String {
-     let name = match content {
-         Content::Document { file_name, .. } if !file_name.trim().is_empty() => file_name.clone(),
-+        // Patched build: without the digest that keeps ZapFast's own copies
-+        // apart.
-         _ => path
-             .file_name()
--            .map(|name| name.to_string_lossy().into_owned())
-+            .map(|name| untagged(&name.to_string_lossy()))
-             .unwrap_or_else(|| "attachment".to_owned()),
-     };
-     crate::safety::plain_file_name(&name).replace(['/', '\\'], "_")
- }
- 
-+/// Patched build: a cached file's name without the ` (digest)` before its
-+/// extension that `backend::worker::file_names` gives it, so
-+/// `Photo 2026-11-30 19.26.12 (9f86d081884c7d65).jpg` saves as
-+/// `Photo 2026-11-30 19.26.12.jpg`. Files cached before ZapFast 0.22.2 hold
-+/// the end of the message's id there instead. Other names stay as they are.
-+fn untagged(name: &str) -> String {
-+    let (stem, extension) = name
-+        .rfind('.')
-+        .map_or((name, ""), |at| (&name[..at], &name[at..]));
-+    let Some((rest, tag)) = stem
-+        .strip_suffix(')')
-+        .and_then(|inner| inner.rsplit_once(" ("))
-+    else {
-+        return name.to_owned();
-+    };
-+    let is_tag = !tag.is_empty()
-+        && tag.len() <= 16
-+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
-+    if !is_tag || rest.trim().is_empty() {
-+        return name.to_owned();
-+    }
-+    format!("{rest}{extension}")
-+}
-+
- /// Whether a conversation has visible content. Used by tests.
- #[allow(dead_code)]
- pub fn has_messages(conversation: &Conversation) -> bool {
-@@ -13925,6 +13951,29 @@ END:VCARD"
-             "invoice_fdp.scr"
-         );
-         assert_eq!(attachment_name(&document("  "), cached), "abc123.pdf");
-+        // Patched build: a readable cached name saves without its tag.
-+        let photo = Content::Image {
-+            caption: None,
-+            media: media(None, None),
-+            motion: None,
-+        };
-+        for tagged in [
-+            "/cache/media/Photo 2026-11-30 19.26.12 (9f86d081884c7d65).jpg",
-+            "/cache/media/Photo 2026-11-30 19.26.12 (D5E6F7A8).jpg",
-+        ] {
-+            assert_eq!(
-+                attachment_name(&photo, Path::new(tagged)),
-+                "Photo 2026-11-30 19.26.12.jpg"
-+            );
-+        }
-+        assert_eq!(
-+            attachment_name(&photo, Path::new("/cache/media/1_s_whatsapp_net-ABC.jpg")),
-+            "1_s_whatsapp_net-ABC.jpg"
-+        );
-+        assert_eq!(
-+            attachment_name(&photo, Path::new("/cache/media/ (D5E6F7A8).jpg")),
-+            " (D5E6F7A8).jpg"
-+        );
-     }
- 
-     /// Builds synthetic attachment metadata for media-state and album regression tests.

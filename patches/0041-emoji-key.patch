@@ -1,0 +1,111 @@
+diff --git a/src/ui/keys.rs b/src/ui/keys.rs
+index 8d13d5f..9ed50ec 100644
+--- a/src/ui/keys.rs
++++ b/src/ui/keys.rs
+@@ -149,8 +149,7 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
+         jump_keys_reach_chat(editing_text, composer_focused, app.composer.is_empty());
+     // A selection, a block or a read-only chat replaces the message field,
+     // which can keep its focus for a frame after.
+-    let composer_typing = composer_focused
+-        && app.chat_view()
++    let composer_shown = app.chat_view()
+         && app.current_chat().is_some_and(|chat| {
+             chat.can_send() && !app.blocklist.contains(&chat.id) && !app.selecting_in(&chat.id)
+         })
+@@ -160,10 +159,16 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
+         && app.recording.is_none()
+         // The call screen covers the chats.
+         && (app.call.is_none() || app.call_surface_hidden);
++    let composer_typing = composer_focused && composer_shown;
+     // The emoji keys open the picker only where the smiley would: beside the
+     // field, which hides the smiley while editing.
+     let emoji_keys_allowed =
+         composer_typing && app.editing.is_none() && app.picker != Some(PickerTab::Emoji);
++    // ZapFastX: Ctrl+Shift+E needs no focus in the field, only the chat in
++    // view, which a narrow window's Calls tab hides.
++    let smiley_shown = composer_shown
++        && app.editing.is_none()
++        && !(app.page == Page::Calls && super::narrow(ctx) && !app.call_picked());
+     // Bold and italic need selected text: without it Ctrl+B is the chat list's.
+     let selected = composer_typing
+         .then(|| egui::TextEdit::load_state(ctx, egui::Id::unique("composer-text")))
+@@ -202,6 +207,12 @@ pub fn handle(app: &mut App, ctx: &egui::Context) {
+                 }
+             }
+         }
++        // Patched build: Ctrl+Shift+E opens and closes the emoji picker, as in
++        // WhatsApp for Windows. Taken even where there is no smiley, since
++        // Ctrl+E below would also match it and archive the chat.
++        if input.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::E) && smiley_shown {
++            actions.push(Action::TogglePicker(PickerTab::Emoji));
++        }
+         let mut key = |modifiers: Modifiers, key: Key, action: Action| {
+             if input.consume_key(modifiers, key) {
+                 actions.push(action);
+@@ -1381,9 +1392,9 @@ const MESSAGES_KEYS: &str = if cfg!(target_os = "macos") {
+ /// Opens the emoji picker from the message input. Control on every platform:
+ /// `label` would show "Ctrl" as ⌘ on macOS.
+ const EMOJI_KEYS: &str = if cfg!(target_os = "macos") {
+-    "Control+. / Control+;"
++    "Control+. / Control+; / Ctrl+Shift+E"
+ } else {
+-    "Ctrl+. / Ctrl+;"
++    "Ctrl+. / Ctrl+; / Ctrl+Shift+E"
+ };
+ 
+ /// Deletes the current message for me. A Mac's Delete key is Backspace, and
+@@ -2977,6 +2988,54 @@ mod tests {
+         ]
+     }
+ 
++    /// Patched build: Ctrl+Shift+E opens and closes the emoji picker of the
++    /// open chat, and never archives it.
++    #[test]
++    fn ctrl_shift_e_is_the_emoji_picker_and_never_archives() {
++        let (_root, mut app, ids) = app_with_chats(1);
++        let ctx = egui::Context::default();
++        for modifiers in ctrl_shift() {
++            app.open_chat = None;
++            assert!(!press(&mut app, &ctx, Key::E, modifiers));
++            assert_eq!(std::mem::take(&mut app.actions), [], "no chat is open");
++            app.open_chat = Some(ids[0].clone());
++            for picker in [None, Some(PickerTab::Gifs), Some(PickerTab::Emoji)] {
++                app.picker = picker;
++                assert!(!press(&mut app, &ctx, Key::E, modifiers));
++                assert_eq!(
++                    std::mem::take(&mut app.actions),
++                    [Action::TogglePicker(PickerTab::Emoji)],
++                    "{modifiers:?} {picker:?}"
++                );
++            }
++            app.picker = None;
++            // Editing hides the smiley, and a selection the message field.
++            app.editing = Some("sent".into());
++            assert!(!press(&mut app, &ctx, Key::E, modifiers));
++            app.editing = None;
++            app.selection = Some((ids[0].clone(), Vec::new()));
++            assert!(!press(&mut app, &ctx, Key::E, modifiers));
++            app.selection = None;
++            assert_eq!(std::mem::take(&mut app.actions), []);
++            // The Calls tab shows the chat beside it only in a wide window.
++            for (width, shown) in [(900.0, true), (500.0, false)] {
++                app.page = Page::Calls;
++                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 700.0));
++                let _ = ctx.run_ui(
++                    egui::RawInput {
++                        screen_rect: Some(screen),
++                        ..Default::default()
++                    },
++                    |_| {},
++                );
++                assert_eq!(super::super::narrow(&ctx), !shown);
++                assert!(!press(&mut app, &ctx, Key::E, modifiers));
++                assert_eq!(std::mem::take(&mut app.actions).len(), usize::from(shown));
++                app.page = Page::Chats;
++            }
++        }
++    }
++
+     /// Ctrl+. and Ctrl+; open the emoji picker from the focused message
+     /// field, as they open GTK's emoji chooser (#822). Elsewhere, with
+     /// another modifier, while editing, or with the emoji tab already open,

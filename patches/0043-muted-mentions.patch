@@ -1,0 +1,260 @@
+diff --git a/src/app.rs b/src/app.rs
+index 03b5eee..8f4fc5d 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -3326,7 +3326,8 @@ impl App {
+             return;
+         };
+         let for_us = chat.is_group() && self.addresses_us(message);
+-        if !notification_eligible(chat, crate::util::now(), message.timestamp, for_us) {
++        let passes = for_us && self.passes_mute(chat, message);
++        if !notification_eligible(chat, crate::util::now(), message.timestamp, passes) {
+             return;
+         }
+         if self.reading_chat(chat_id, self.window_focused) {
+@@ -3416,7 +3417,8 @@ impl App {
+         };
+         let now = crate::util::now();
+         let for_us = chat.is_group() && self.addresses_us(message);
+-        if !chat_notifiable(chat, now, for_us) || now - message.timestamp > max_age {
++        let passes = for_us && self.passes_mute(chat, message);
++        if !chat_notifiable(chat, now, passes) || now - message.timestamp > max_age {
+             return;
+         }
+         if self.reading_chat(chat_id, window_focused) {
+@@ -3565,6 +3567,31 @@ impl App {
+                 .is_some_and(|quoted| is_us(&quoted.sender))
+     }
+ 
++    /// ZapFastX: whether a message for us notifies from its group while that
++    /// is muted or archived, as the setting has it. As in WhatsApp, `@all`
++    /// never does from an archived group, and nothing does from a person
++    /// whose own chat is muted.
++    fn passes_mute(&self, group: &Chat, message: &Message) -> bool {
++        use crate::settings::MutedMentions;
++        let setting = self.settings.muted_mentions;
++        if setting == MutedMentions::Off
++            || self
++                .chat(&message.sender)
++                .is_some_and(|chat| chat.muted(crate::util::now()))
++        {
++            return false;
++        }
++        if setting == MutedMentions::WithAll && !group.archived {
++            return true;
++        }
++        // Without the mention of everyone, it still has to be for us.
++        let mut named = message.clone();
++        named
++            .mentions
++            .retain(|mention| !crate::mentions::is_everyone(mention));
++        self.addresses_us(&named)
++    }
++
+     /// Binds attachment paste to the new window's existing Wayland data device.
+     #[cfg(target_os = "linux")]
+     pub fn attach_clipboard(&mut self, display: Option<raw_window_handle::RawDisplayHandle>) {
+@@ -37395,6 +37422,69 @@ mod app_lock_tests {
+         }
+     }
+ 
++    /// ZapFastX: the setting for messages for us in muted groups.
++    #[test]
++    fn the_setting_says_what_notifies_from_a_muted_group() {
++        use crate::settings::MutedMentions;
++        const GROUP: &str = "2@g.us";
++        const ME: &str = "15550009999@s.whatsapp.net";
++        let me = || crate::model::MentionRef {
++            user: "15550009999".into(),
++            id: ME.into(),
++        };
++        let shown = |setting, archived: bool, mentions: Vec<_>, sender_muted: bool| {
++            let mut app = unlocked_app();
++            app.settings.muted_mentions = setting;
++            app.me = Some(ME.into());
++            let incoming = Message {
++                chat: GROUP.into(),
++                mentions,
++                ..incoming(&mut app)
++            };
++            if sender_muted {
++                let mut own = Chat::new(incoming.sender.clone(), "Ada".into());
++                own.muted_until = Some(i64::MAX);
++                app.chats.retain(|chat| chat.id != own.id);
++                app.chats.push(own);
++            }
++            let mut group = Chat::new(GROUP.into(), "Engineers".into());
++            group.unread = 1;
++            group.archived = archived;
++            group.muted_until = (!archived).then_some(i64::MAX);
++            app.chats.push(group);
++            app.apply_backend_event(
++                Event::Incoming {
++                    chat: GROUP.into(),
++                    message: Box::new(incoming),
++                    notify: true,
++                },
++                true,
++            );
++            app.flush_pending_notifications(
++                Instant::now() + READ_SYNC_GRACE + Duration::from_secs(1),
++            );
++            !app.notifications.shown.is_empty()
++        };
++        let all = || crate::mentions::everyone_ref();
++        let (off, on, with_all) = (
++            MutedMentions::Off,
++            MutedMentions::ForMe,
++            MutedMentions::WithAll,
++        );
++        for archived in [false, true] {
++            assert!(!shown(off, archived, vec![me()], false));
++            assert!(shown(on, archived, vec![me()], false));
++            assert!(!shown(on, archived, vec![all()], false));
++            assert!(shown(on, archived, vec![all(), me()], false));
++            assert!(shown(with_all, archived, vec![me()], false));
++            assert_eq!(shown(with_all, archived, vec![all()], false), !archived);
++            for setting in MutedMentions::ALL {
++                assert!(!shown(setting, archived, Vec::new(), false));
++                assert!(!shown(setting, archived, vec![me()], true));
++            }
++        }
++    }
++
+     #[test]
+     fn pending_notification_fires_once_grace_period_elapses() {
+         let mut app = unlocked_app();
+diff --git a/src/settings.rs b/src/settings.rs
+index d8eb49c..5196d2a 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -407,6 +407,31 @@ impl NotificationLimit {
+     }
+ }
+ 
++/// ZapFastX: which messages still notify from a group that is muted or
++/// archived.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum MutedMentions {
++    Off,
++    /// Ones that mention us by name or reply to us.
++    #[default]
++    ForMe,
++    /// In a muted group, `@all` too.
++    WithAll,
++}
++
++impl MutedMentions {
++    pub const ALL: [MutedMentions; 3] = [Self::Off, Self::ForMe, Self::WithAll];
++
++    pub fn label(self, locale: crate::i18n::Locale) -> std::borrow::Cow<'static, str> {
++        match self {
++            Self::Off => crate::i18n::gettext(locale, "Off"),
++            Self::ForMe => crate::i18n::gettext(locale, "On"),
++            Self::WithAll => crate::i18n::gettext(locale, "On, also for @all"),
++        }
++    }
++}
++
+ /// The sound a new-message notification makes.
+ #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+ #[serde(rename_all = "snake_case")]
+@@ -547,6 +572,9 @@ pub struct Settings {
+     pub send_group_receipts: bool,
+     /// ZapFastX: cover messages deleted for everyone until hovered.
+     pub cover_deleted: bool,
++    /// ZapFastX: whether mentions and replies notify from muted groups.
++    #[serde(deserialize_with = "known_or_default")]
++    pub muted_mentions: MutedMentions,
+     /// ZapFastX: with read receipts off, a reply sends the read receipts for
+     /// what it answers (see `App::reads_on_reply`).
+     pub receipts_on_reply: bool,
+@@ -798,6 +826,7 @@ impl Default for Settings {
+             show_wallpaper: true,
+             send_group_receipts: true,
+             cover_deleted: false,
++            muted_mentions: MutedMentions::default(),
+             receipts_on_reply: false,
+             wallpaper_color: WallpaperColor::Theme,
+             dark_wallpaper_color: WallpaperColor::Theme,
+@@ -1325,10 +1354,38 @@ where
+     Ok(serde_json::from_value(value).unwrap_or_default())
+ }
+ 
++/// ZapFastX: reads a choice of ours in the same way, as its default when a
++/// newer build wrote one this build does not know.
++fn known_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
++where
++    D: serde::Deserializer<'de>,
++    T: serde::de::DeserializeOwned + Default,
++{
++    let value = serde_json::Value::deserialize(deserializer)?;
++    Ok(serde_json::from_value(value).unwrap_or_default())
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+ 
++    /// ZapFastX: so does a choice of ours a newer build wrote.
++    #[test]
++    fn an_unknown_choice_for_muted_groups_keeps_the_other_settings() {
++        for (written, read) in [
++            (r#""off""#, MutedMentions::Off),
++            (r#""for_me""#, MutedMentions::ForMe),
++            (r#""with_all""#, MutedMentions::WithAll),
++            (r#""admins_only""#, MutedMentions::ForMe),
++            ("7", MutedMentions::ForMe),
++        ] {
++            let json = format!(r#"{{"muted_mentions":{written},"enter_sends":false}}"#);
++            let settings: Settings = serde_json::from_str(&json).unwrap();
++            assert_eq!(settings.muted_mentions, read, "{written}");
++            assert!(!settings.enter_sends);
++        }
++    }
++
+     /// An unknown remembered tab opens Emoji and keeps every other setting.
+     #[test]
+     fn an_unknown_picker_tab_keeps_the_other_settings() {
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 5062cc3..2114e1b 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -680,6 +680,36 @@ fn sections(app: &App) -> Vec<Section> {
+                 theme::reveal_focus(&response);
+             },
+         );
++        notifications.row(
++            translated(locale, "Mentions and replies in muted groups"),
++            translated(
++                locale,
++                "Notify me when someone mentions me or replies to me in a group I muted or archived.",
++            ),
++            |ui, app| {
++                let palette = app.palette;
++                let locale = app.locale;
++                let selected = app.settings.muted_mentions;
++                let shown = selected.label(locale);
++                let response = super::mirror::combo(ui, egui::ComboBox::from_id_salt("muted_mentions")
++                    .selected_text(crate::bidi::atom(&*shown))
++                    .width(200.0_f32.min(ui.available_width())), |ui| {
++                        for choice in crate::settings::MutedMentions::ALL {
++                            if theme_option(
++                                ui,
++                                &palette,
++                                choice.label(locale).as_ref(),
++                                choice == selected,
++                            ) {
++                                app.settings.muted_mentions = choice;
++                                app.mark_settings_dirty();
++                            }
++                        }
++                    });
++                let response = response.bidi_selected(&shown);
++                theme::reveal_focus(&response);
++            },
++        );
+         notifications.toggle(
+             translated(locale, "Play sounds for group messages"),
+             translated(

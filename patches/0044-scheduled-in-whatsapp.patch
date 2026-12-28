@@ -1,0 +1,3472 @@
+diff --git a/src/archive.rs b/src/archive.rs
+index cfb5be9..31468b0 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -23,6 +23,9 @@ pub use calls::CALL_LOG_LIMIT;
+ mod drafts;
+ mod encryption;
+ pub use encryption::{archive_key_identity, copy_archive_key, forget_archive_key};
++/// Patched build.
++mod envelopes;
++pub use envelopes::{ScheduledEnvelope, ScheduledKey, UnsupportedRow};
+ mod favorites;
+ pub use favorites::Favorite;
+ mod labels;
+@@ -775,6 +778,7 @@ impl Archive {
+         connection.execute_batch(SCHEMA)?;
+         connection.execute_batch(labels::SCHEMA)?;
+         connection.execute_batch(polls::SCHEMA)?;
++        connection.execute_batch(envelopes::SCHEMA)?;
+         connection.execute_batch(drafts::SCHEMA)?;
+         connection.execute_batch(stickers::SCHEMA)?;
+         connection.execute_batch(favorites::SCHEMA)?;
+@@ -1930,6 +1934,8 @@ impl Archive {
+                     AND poll_votes.choices IS NULL AND excluded.choices IS NOT NULL)",
+             params![lid_chat, phone_chat],
+         )?;
++        // Patched build: see `envelopes`.
++        self.move_scheduled(&lid_chat, &phone_chat)?;
+         transaction.execute(
+             "INSERT OR IGNORE INTO local_chat_labels (chat, label) SELECT ?2, label FROM local_chat_labels WHERE chat = ?1",
+             params![lid_chat, phone_chat],
+@@ -2971,6 +2977,8 @@ impl Archive {
+             .execute("DELETE FROM chats WHERE id = ?1", params![chat])?
+             > 0;
+         self.purge_chat_rows(chat)?;
++        // Patched build: see `envelopes`. A chat only cleared keeps them.
++        self.drop_scheduled_of(chat)?;
+         Ok(Removed {
+             existed,
+             media,
+@@ -4008,7 +4016,7 @@ impl Archive {
+     /// Clears all archived data during unlinking.
+     pub fn clear(&self) -> Result<()> {
+         self.connection.execute_batch(
+-            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM cleared_calls; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM message_pins; DELETE FROM stickers; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes; DELETE FROM sending;",
++            "DELETE FROM poll_history; DELETE FROM poll_votes; DELETE FROM polls; DELETE FROM scheduled_messages; DELETE FROM scheduled_keys; DELETE FROM scheduled_reveals; DELETE FROM group_receipts; DELETE FROM edit_ids; DELETE FROM cleared_calls; DELETE FROM messages; DELETE FROM stars; DELETE FROM motion_clips; DELETE FROM statuses; DELETE FROM community_subgroups; DELETE FROM communities; DELETE FROM chats; DELETE FROM chat_removals; DELETE FROM message_removals; DELETE FROM pending_message_removals; DELETE FROM contacts; DELETE FROM meta; DELETE FROM lids; DELETE FROM drafts; DELETE FROM message_pins; DELETE FROM stickers; DELETE FROM local_chat_labels; DELETE FROM local_labels; DELETE FROM removed_recent_stickers; DELETE FROM favorite_stickers; DELETE FROM favorites; DELETE FROM favorite_changes; DELETE FROM sending;",
+         )
+     }
+ }
+diff --git a/src/archive/envelopes.rs b/src/archive/envelopes.rs
+new file mode 100644
+index 0000000..93f3d0d
+--- /dev/null
++++ b/src/archive/envelopes.rs
+@@ -0,0 +1,631 @@
++//! Patched build: carries upstream PR #1621 (issue #1614), with changes.
++//!
++//! Scheduled messages kept out of the chat until WhatsApp posts them. These
++//! are the ones scheduled in WhatsApp itself; ZapFast's own send-later queue
++//! is `crate::scheduled`, in the meta table, and shares nothing with these.
++//!
++//! A scheduled message arrives as an encrypted envelope (a
++//! `conditional_reveal_message` of type `SCHEDULED_MESSAGE`), and the
++//! notification that follows carries the key that opens it. Neither is a
++//! message of its own: the envelope waits here, off the chat, and is filed
++//! under the id it came with when the reveal opens it.
++//!
++//! A reveal can arrive before the envelope an offline catch-up has not
++//! delivered yet, so its key waits here too. `scheduled_reveals` records the
++//! reveal key ids WhatsApp has revealed or posted, and whether the message has
++//! been filed since, which keeps a repeated notification, or a redelivery of
++//! the envelope, from showing it twice.
++//!
++//! What never opens does not stay: see [`KEEP_DAYS`]. Clearing a chat keeps
++//! what is scheduled in it, and deleting the chat drops it, as WhatsApp does.
++
++use super::{Archive, Result};
++use rusqlite::{OptionalExtension, params};
++
++pub const SCHEMA: &str = "
++CREATE TABLE IF NOT EXISTS scheduled_messages (
++    chat TEXT NOT NULL, id TEXT NOT NULL, reveal_key_id TEXT NOT NULL,
++    sender TEXT NOT NULL, from_me INTEGER NOT NULL, timestamp INTEGER NOT NULL,
++    scheduled_at INTEGER NOT NULL DEFAULT 0, sender_name TEXT, raw BLOB NOT NULL,
++    kept_at INTEGER NOT NULL DEFAULT 0,
++    PRIMARY KEY (chat, id)
++);
++CREATE INDEX IF NOT EXISTS scheduled_messages_by_key
++    ON scheduled_messages (reveal_key_id);
++CREATE TABLE IF NOT EXISTS scheduled_keys (
++    reveal_key_id TEXT PRIMARY KEY, chat TEXT,
++    scheduled_at INTEGER NOT NULL DEFAULT 0, key BLOB NOT NULL,
++    kept_at INTEGER NOT NULL DEFAULT 0
++);
++CREATE TABLE IF NOT EXISTS scheduled_reveals (
++    reveal_key_id TEXT PRIMARY KEY, filed INTEGER NOT NULL DEFAULT 0,
++    at INTEGER NOT NULL DEFAULT 0
++);
++CREATE TRIGGER IF NOT EXISTS delete_scheduled_messages AFTER DELETE ON messages BEGIN
++    DELETE FROM scheduled_messages WHERE chat = OLD.chat AND id = OLD.id;
++END;
++";
++
++/// How long an envelope, a key or the note of a reveal is kept past the time
++/// it was due, or past its arrival when that is unknown or later. WhatsApp Web
++/// keeps them as long (`SCHEDULED_MSG_REVEAL_KEY_RETENTION_DAYS`).
++const KEEP_DAYS: i64 = 30;
++
++/// One envelope waiting for the reveal that opens it. Its contents are never
++/// shown, counted, or notified before then.
++pub struct ScheduledEnvelope {
++    pub chat: String,
++    pub id: String,
++    pub reveal_key_id: String,
++    pub sender: String,
++    pub from_me: bool,
++    pub timestamp: i64,
++    /// Unix seconds it is meant to be posted, `0` when it did not say.
++    pub scheduled_at: i64,
++    pub sender_name: Option<String>,
++    /// The envelope's own protobuf, kept to open it later. Empty while this
++    /// device could not read the envelope itself and its sender is asked for
++    /// it again. One of ours that the phone's history brought is not sealed.
++    pub raw: Vec<u8>,
++}
++
++/// A message row an older build showed as unsupported, with what its reveal
++/// needs to file the real message in its place.
++pub struct UnsupportedRow {
++    pub id: String,
++    pub sender: String,
++    pub sender_name: Option<String>,
++    pub from_me: bool,
++    /// The row's raw protobuf, which may be a scheduled envelope.
++    pub raw: Vec<u8>,
++}
++
++/// The key of a reveal whose envelope has not arrived yet, or of one of our
++/// own messages the phone has not posted yet.
++pub struct ScheduledKey {
++    pub reveal_key_id: String,
++    pub chat: Option<String>,
++    /// Unix seconds the phone means to post it, `0` when the notification
++    /// named no time.
++    pub scheduled_at: i64,
++    pub key: Vec<u8>,
++}
++
++impl Archive {
++    /// Keeps an envelope off the chat until its reveal opens it. A redelivery
++    /// replaces the row it repeats, unless this device could not read it.
++    pub fn save_scheduled_envelope(&self, envelope: &ScheduledEnvelope) -> Result<()> {
++        self.connection.execute(
++            "INSERT INTO scheduled_messages
++                (chat, id, reveal_key_id, sender, from_me, timestamp, sender_name, raw,
++                 scheduled_at, kept_at)
++             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
++             ON CONFLICT(chat, id) DO UPDATE SET
++                reveal_key_id = excluded.reveal_key_id,
++                sender = excluded.sender,
++                from_me = excluded.from_me,
++                timestamp = excluded.timestamp,
++                sender_name = COALESCE(excluded.sender_name, scheduled_messages.sender_name),
++                raw = CASE WHEN length(excluded.raw) > 0
++                    THEN excluded.raw ELSE scheduled_messages.raw END,
++                scheduled_at = CASE WHEN excluded.scheduled_at > 0
++                    THEN excluded.scheduled_at ELSE scheduled_messages.scheduled_at END",
++            params![
++                envelope.chat,
++                envelope.id,
++                envelope.reveal_key_id,
++                envelope.sender,
++                envelope.from_me,
++                envelope.timestamp,
++                envelope.sender_name,
++                envelope.raw,
++                envelope.scheduled_at,
++                crate::util::now(),
++            ],
++        )?;
++        Ok(())
++    }
++
++    /// The envelope waiting under this chat and message id.
++    pub fn scheduled_envelope(&self, chat: &str, id: &str) -> Result<Option<ScheduledEnvelope>> {
++        self.connection
++            .query_row(
++                "SELECT chat, id, reveal_key_id, sender, from_me, timestamp, sender_name, raw,
++                        scheduled_at
++                 FROM scheduled_messages WHERE chat = ?1 AND id = ?2",
++                params![chat, id],
++                envelope_row,
++            )
++            .optional()
++    }
++
++    /// Every envelope waiting for this reveal key id.
++    pub fn scheduled_envelopes_for(&self, reveal_key_id: &str) -> Result<Vec<ScheduledEnvelope>> {
++        let mut statement = self.connection.prepare(
++            "SELECT chat, id, reveal_key_id, sender, from_me, timestamp, sender_name, raw,
++                    scheduled_at
++             FROM scheduled_messages WHERE reveal_key_id = ?1",
++        )?;
++        let rows = statement.query_map(params![reveal_key_id], envelope_row)?;
++        rows.collect()
++    }
++
++    /// Drops the envelope of a message that was cancelled or deleted before it
++    /// was posted, and keeps out any other copy of it, as a deletion does.
++    pub fn withdraw_scheduled_envelope(&self, chat: &str, id: &str) -> Result<()> {
++        self.connection.execute(
++            "INSERT INTO message_removals (account, chat, id)
++             VALUES (COALESCE((SELECT value FROM meta WHERE key = 'me_pn'), ''), ?1, ?2)
++             ON CONFLICT(chat, id) DO UPDATE SET account = excluded.account",
++            params![chat, id],
++        )?;
++        self.delete_scheduled_envelope(chat, id)
++    }
++
++    /// Drops the envelope, once its message was filed.
++    pub fn delete_scheduled_envelope(&self, chat: &str, id: &str) -> Result<()> {
++        self.connection.execute(
++            "DELETE FROM scheduled_messages WHERE chat = ?1 AND id = ?2",
++            params![chat, id],
++        )?;
++        Ok(())
++    }
++
++    /// Remembers a reveal key until the envelope it opens arrives, or, for one
++    /// of our own, until the phone posts it.
++    pub fn save_scheduled_key(&self, key: &ScheduledKey) -> Result<()> {
++        self.connection.execute(
++            "INSERT INTO scheduled_keys (reveal_key_id, chat, scheduled_at, key, kept_at)
++             VALUES (?1, ?2, ?3, ?4, ?5)
++             ON CONFLICT(reveal_key_id) DO UPDATE SET
++                chat = COALESCE(scheduled_keys.chat, excluded.chat),
++                scheduled_at = CASE WHEN excluded.scheduled_at > 0
++                    THEN excluded.scheduled_at ELSE scheduled_keys.scheduled_at END,
++                key = excluded.key",
++            params![
++                key.reveal_key_id,
++                key.chat,
++                key.scheduled_at,
++                key.key,
++                crate::util::now()
++            ],
++        )?;
++        Ok(())
++    }
++
++    /// The key held for this reveal key id, if any.
++    pub fn scheduled_key(&self, reveal_key_id: &str) -> Result<Option<ScheduledKey>> {
++        self.connection
++            .query_row(
++                "SELECT reveal_key_id, chat, scheduled_at, key FROM scheduled_keys
++                 WHERE reveal_key_id = ?1",
++                params![reveal_key_id],
++                |row| {
++                    Ok(ScheduledKey {
++                        reveal_key_id: row.get(0)?,
++                        chat: row.get(1)?,
++                        scheduled_at: row.get(2)?,
++                        key: row.get(3)?,
++                    })
++                },
++            )
++            .optional()
++    }
++
++    /// Forgets a key once it opened its envelope, so no secret outlives the
++    /// message it was for.
++    pub fn delete_scheduled_key(&self, reveal_key_id: &str) -> Result<()> {
++        self.connection.execute(
++            "DELETE FROM scheduled_keys WHERE reveal_key_id = ?1",
++            params![reveal_key_id],
++        )?;
++        Ok(())
++    }
++
++    /// Records that WhatsApp revealed or posted the message, so its envelope
++    /// may be opened, now or when it arrives. The reveal key id is no secret.
++    pub fn mark_scheduled_revealed(&self, reveal_key_id: &str) -> Result<()> {
++        self.connection.execute(
++            "INSERT OR IGNORE INTO scheduled_reveals (reveal_key_id, at) VALUES (?1, ?2)",
++            params![reveal_key_id, crate::util::now()],
++        )?;
++        Ok(())
++    }
++
++    /// When WhatsApp's word that the message was revealed or posted came.
++    pub fn scheduled_revealed_at(&self, reveal_key_id: &str) -> Result<Option<i64>> {
++        self.connection
++            .query_row(
++                "SELECT at FROM scheduled_reveals WHERE reveal_key_id = ?1 AND at > 0",
++                params![reveal_key_id],
++                |row| row.get(0),
++            )
++            .optional()
++    }
++
++    /// Records that the message was filed, so a repeated notification or a
++    /// redelivery of its envelope adds nothing.
++    pub fn mark_scheduled_filed(&self, reveal_key_id: &str) -> Result<()> {
++        self.connection.execute(
++            "INSERT INTO scheduled_reveals (reveal_key_id, filed, at) VALUES (?1, 1, ?2)
++             ON CONFLICT(reveal_key_id) DO UPDATE SET filed = 1",
++            params![reveal_key_id, crate::util::now()],
++        )?;
++        Ok(())
++    }
++
++    /// Whether nothing more is to come for this reveal key id: its message
++    /// was filed.
++    pub fn scheduled_filed(&self, reveal_key_id: &str) -> Result<bool> {
++        self.connection.query_row(
++            "SELECT EXISTS(SELECT 1 FROM scheduled_reveals WHERE reveal_key_id = ?1 AND filed)",
++            params![reveal_key_id],
++            |row| row.get(0),
++        )
++    }
++
++    /// Whether WhatsApp revealed or posted the message behind this key id.
++    pub fn scheduled_revealed(&self, reveal_key_id: &str) -> Result<bool> {
++        self.connection.query_row(
++            "SELECT EXISTS(SELECT 1 FROM scheduled_reveals WHERE reveal_key_id = ?1)",
++            params![reveal_key_id],
++            |row| row.get(0),
++        )
++    }
++
++    /// The rows an older build showed as unsupported: one of them may be an
++    /// envelope a reveal can still open (#1614).
++    pub fn unsupported_messages(&self, chat: &str) -> Result<Vec<UnsupportedRow>> {
++        let mut statement = self.connection.prepare(
++            "SELECT id, sender, from_me, raw, sender_name FROM messages
++             WHERE chat = ?1 AND raw IS NOT NULL
++             AND json_extract(content, '$.kind') = 'unsupported'",
++        )?;
++        let rows = statement.query_map(params![chat], |row| {
++            Ok(UnsupportedRow {
++                id: row.get(0)?,
++                sender: row.get(1)?,
++                from_me: row.get::<_, i64>(2)? != 0,
++                raw: row.get(3)?,
++                sender_name: row.get(4)?,
++            })
++        })?;
++        rows.collect()
++    }
++
++    /// Removes the row a scheduled message left in its chat before it was
++    /// known for one, and takes it off the unread count. No deletion is
++    /// recorded: the message is still to be posted under the same id.
++    pub fn take_back_message(&self, chat: &str, id: &str) -> Result<bool> {
++        // The unread messages are the newest ones. Several may share the
++        // second of the read position, so they are told apart as
++        // `mark_read_to` does.
++        self.connection.execute(
++            "UPDATE chats SET unread = unread - 1 WHERE id = ?1 AND EXISTS(
++                SELECT 1 FROM messages gone
++                WHERE gone.chat = ?1 AND gone.id = ?2 AND gone.from_me = 0
++                AND chats.unread > (SELECT COUNT(*) FROM messages m
++                    WHERE m.chat = ?1 AND m.from_me = 0 AND m.id NOT LIKE 'zapfast-timer-%'
++                    AND (m.timestamp > gone.timestamp
++                         OR (m.timestamp = gone.timestamp AND
++                             (COALESCE(m.history_order, 9223372036854775807), m.rowid) >
++                             (COALESCE(gone.history_order, 9223372036854775807), gone.rowid)))))",
++            params![chat, id],
++        )?;
++        let removed = self.connection.execute(
++            "DELETE FROM messages WHERE chat = ?1 AND id = ?2",
++            params![chat, id],
++        )?;
++        Ok(removed > 0)
++    }
++
++    /// The reveal key ids whose envelope and key are both here though WhatsApp
++    /// has revealed them: filing the message failed.
++    pub fn scheduled_unfiled(&self) -> Result<Vec<String>> {
++        self.connection
++            .prepare(
++                "SELECT DISTINCT m.reveal_key_id FROM scheduled_messages m
++                 JOIN scheduled_reveals r ON r.reveal_key_id = m.reveal_key_id
++                 JOIN scheduled_keys k ON k.reveal_key_id = m.reveal_key_id",
++            )?
++            .query_map([], |row| row.get(0))?
++            .collect()
++    }
++
++    /// Drops the envelopes, keys and notes of reveals that are too old at
++    /// `now` (see [`KEEP_DAYS`]), and says how many envelopes and keys went.
++    pub fn drop_stale_scheduled(&self, now: i64) -> Result<usize> {
++        let before = now - KEEP_DAYS * 24 * 60 * 60;
++        let envelopes = self.connection.execute(
++            "DELETE FROM scheduled_messages WHERE MAX(scheduled_at, kept_at) < ?1",
++            params![before],
++        )?;
++        let keys = self.connection.execute(
++            "DELETE FROM scheduled_keys WHERE MAX(scheduled_at, kept_at) < ?1",
++            params![before],
++        )?;
++        self.connection.execute(
++            "DELETE FROM scheduled_reveals WHERE at < ?1",
++            params![before],
++        )?;
++        Ok(envelopes + keys)
++    }
++
++    /// Drops what is scheduled in a chat that was deleted.
++    pub(super) fn drop_scheduled_of(&self, chat: &str) -> Result<()> {
++        // Keys that never said which chat they are for are found by their
++        // envelope.
++        self.connection.execute(
++            "DELETE FROM scheduled_keys WHERE chat = ?1 OR reveal_key_id IN
++                (SELECT reveal_key_id FROM scheduled_messages WHERE chat = ?1)",
++            params![chat],
++        )?;
++        self.connection.execute(
++            "DELETE FROM scheduled_messages WHERE chat = ?1",
++            params![chat],
++        )?;
++        Ok(())
++    }
++
++    /// Moves what is scheduled under a privacy id to its phone number's chat.
++    pub(super) fn move_scheduled(&self, from: &str, to: &str) -> Result<()> {
++        self.connection.execute(
++            "UPDATE OR IGNORE scheduled_messages SET chat = ?2 WHERE chat = ?1",
++            params![from, to],
++        )?;
++        self.connection.execute(
++            "DELETE FROM scheduled_messages WHERE chat = ?1",
++            params![from],
++        )?;
++        self.connection.execute(
++            "UPDATE scheduled_keys SET chat = ?2 WHERE chat = ?1",
++            params![from, to],
++        )?;
++        Ok(())
++    }
++}
++
++fn envelope_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScheduledEnvelope> {
++    Ok(ScheduledEnvelope {
++        chat: row.get(0)?,
++        id: row.get(1)?,
++        reveal_key_id: row.get(2)?,
++        sender: row.get(3)?,
++        from_me: row.get::<_, i64>(4)? != 0,
++        timestamp: row.get(5)?,
++        sender_name: row.get(6)?,
++        raw: row.get(7)?,
++        scheduled_at: row.get(8)?,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn envelope(id: &str) -> ScheduledEnvelope {
++        ScheduledEnvelope {
++            chat: "1@s.whatsapp.net".into(),
++            id: id.into(),
++            reveal_key_id: "key-1".into(),
++            sender: "1@s.whatsapp.net".into(),
++            from_me: false,
++            timestamp: 100,
++            scheduled_at: 200,
++            sender_name: Some("Ada".into()),
++            raw: vec![1, 2, 3],
++        }
++    }
++
++    fn key() -> ScheduledKey {
++        ScheduledKey {
++            reveal_key_id: "key-1".into(),
++            chat: Some("1@s.whatsapp.net".into()),
++            scheduled_at: 200,
++            key: vec![7; 32],
++        }
++    }
++
++    #[test]
++    fn an_envelope_waits_under_its_chat_and_id_until_it_is_settled() {
++        let archive = Archive::in_memory().unwrap();
++        archive
++            .save_scheduled_envelope(&envelope("pending"))
++            .unwrap();
++        let waiting = archive
++            .scheduled_envelope("1@s.whatsapp.net", "pending")
++            .unwrap()
++            .expect("waiting");
++        assert_eq!(waiting.sender_name.as_deref(), Some("Ada"));
++        assert_eq!(waiting.raw, [1, 2, 3]);
++        assert!(!archive.scheduled_revealed("key-1").unwrap());
++        assert_eq!(archive.scheduled_envelopes_for("key-1").unwrap().len(), 1);
++
++        archive
++            .delete_scheduled_envelope("1@s.whatsapp.net", "pending")
++            .unwrap();
++        assert!(
++            archive
++                .scheduled_envelope("1@s.whatsapp.net", "pending")
++                .unwrap()
++                .is_none()
++        );
++        archive.mark_scheduled_revealed("key-1").unwrap();
++        assert!(archive.scheduled_revealed("key-1").unwrap());
++        assert!(!archive.scheduled_filed("key-1").unwrap());
++        archive.mark_scheduled_filed("key-1").unwrap();
++        assert!(archive.scheduled_filed("key-1").unwrap());
++    }
++
++    #[test]
++    fn a_deleted_message_takes_its_pending_envelope_with_it() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "1@s.whatsapp.net";
++        archive
++            .insert_message(
++                &super::super::tests::message(chat, "pending", 100, false),
++                None,
++            )
++            .unwrap();
++        archive
++            .save_scheduled_envelope(&envelope("pending"))
++            .unwrap();
++        archive.delete_message(chat, "pending").unwrap();
++        assert!(
++            archive
++                .scheduled_envelope(chat, "pending")
++                .unwrap()
++                .is_none()
++        );
++    }
++
++    #[test]
++    fn the_key_and_its_reveal_survive_an_encrypted_restart() {
++        let directory = tempfile::tempdir().unwrap();
++        let path = directory.path().join("archive.db");
++        {
++            let archive = Archive::open_with_key(&path, &[42; 32]).unwrap();
++            archive
++                .save_scheduled_envelope(&envelope("pending"))
++                .unwrap();
++            archive.save_scheduled_key(&key()).unwrap();
++        }
++        let archive = Archive::open_with_key(&path, &[42; 32]).unwrap();
++        let kept = archive.scheduled_key("key-1").unwrap().expect("key");
++        assert_eq!(kept.key, vec![7; 32]);
++        assert_eq!(kept.scheduled_at, 200);
++        assert_eq!(
++            archive.scheduled_envelopes_for("key-1").unwrap().len(),
++            1,
++            "the envelope survives the restart"
++        );
++        // Clearing the archive, as unlinking does, leaves none of it.
++        archive.clear().unwrap();
++        assert!(archive.scheduled_key("key-1").unwrap().is_none());
++        assert!(archive.scheduled_envelopes_for("key-1").unwrap().is_empty());
++        assert!(!archive.scheduled_revealed("key-1").unwrap());
++    }
++
++    // --- what this fork changed -------------------------------------------
++
++    /// WhatsApp keeps them thirty days past the time they were due.
++    #[test]
++    fn what_never_opened_goes_after_thirty_days() {
++        const DAY: i64 = 24 * 60 * 60;
++        let archive = Archive::in_memory().unwrap();
++        let now = crate::util::now();
++        let left = |archive: &Archive| {
++            (
++                archive.scheduled_envelopes_for("key-1").unwrap().len(),
++                archive.scheduled_key("key-1").unwrap().is_some(),
++                archive.scheduled_revealed("key-1").unwrap(),
++            )
++        };
++        archive
++            .save_scheduled_envelope(&envelope("pending"))
++            .unwrap();
++        archive.save_scheduled_key(&key()).unwrap();
++        archive.mark_scheduled_revealed("key-1").unwrap();
++        // One of ours due in forty days, with its key.
++        let later = ScheduledEnvelope {
++            reveal_key_id: "key-2".into(),
++            scheduled_at: now + 40 * DAY,
++            ..envelope("later")
++        };
++        archive.save_scheduled_envelope(&later).unwrap();
++        archive
++            .save_scheduled_key(&ScheduledKey {
++                reveal_key_id: "key-2".into(),
++                scheduled_at: now + 40 * DAY,
++                ..key()
++            })
++            .unwrap();
++
++        assert_eq!(archive.drop_stale_scheduled(now + 29 * DAY).unwrap(), 0);
++        assert_eq!(left(&archive), (1, true, true));
++        // Said again, it is not kept any longer for it.
++        archive.save_scheduled_key(&key()).unwrap();
++        assert_eq!(archive.drop_stale_scheduled(now + 31 * DAY).unwrap(), 2);
++        assert_eq!(left(&archive), (0, false, false));
++        assert_eq!(archive.scheduled_envelopes_for("key-2").unwrap().len(), 1);
++        assert!(archive.scheduled_key("key-2").unwrap().is_some());
++        assert_eq!(archive.drop_stale_scheduled(now + 71 * DAY).unwrap(), 2);
++    }
++
++    /// As WhatsApp does: a chat cleared keeps what is scheduled in it. The
++    /// other chat's is left alone, and unlinking leaves nothing.
++    #[test]
++    fn a_deleted_chat_takes_what_is_scheduled_in_it_and_a_cleared_one_does_not() {
++        let archive = Archive::in_memory().unwrap();
++        let (chat, other) = ("1@s.whatsapp.net", "2@s.whatsapp.net");
++        for (chat, reveal_key_id) in [(chat, "key-1"), (other, "key-2")] {
++            archive.ensure_chat(chat, "Ada").unwrap();
++            archive
++                .save_scheduled_envelope(&ScheduledEnvelope {
++                    chat: chat.into(),
++                    reveal_key_id: reveal_key_id.into(),
++                    ..envelope("pending")
++                })
++                .unwrap();
++            // A notification need not name the chat its key is for.
++            archive
++                .save_scheduled_key(&ScheduledKey {
++                    reveal_key_id: reveal_key_id.into(),
++                    chat: None,
++                    ..key()
++                })
++                .unwrap();
++        }
++        let held = |archive: &Archive, chat: &str, reveal_key_id: &str| {
++            (
++                archive
++                    .scheduled_envelope(chat, "pending")
++                    .unwrap()
++                    .is_some(),
++                archive.scheduled_key(reveal_key_id).unwrap().is_some(),
++            )
++        };
++        archive.clear_chat(chat).unwrap();
++        assert_eq!(held(&archive, chat, "key-1"), (true, true));
++        archive.delete_chat(chat).unwrap();
++        assert_eq!(held(&archive, chat, "key-1"), (false, false));
++        assert_eq!(held(&archive, other, "key-2"), (true, true));
++        archive.clear().unwrap();
++        assert_eq!(held(&archive, other, "key-2"), (false, false));
++    }
++
++    #[test]
++    fn a_message_taken_back_leaves_the_unread_count_and_no_barrier() {
++        let archive = Archive::in_memory().unwrap();
++        let chat = "1@s.whatsapp.net";
++        archive.ensure_chat(chat, "Ada").unwrap();
++        for (id, at) in [("read", 100), ("unread", 200)] {
++            archive
++                .insert_message(&super::super::tests::message(chat, id, at, false), None)
++                .unwrap();
++        }
++        archive.mark_read_to(chat, "read").unwrap();
++        archive.set_unread(chat, 1).unwrap();
++        assert!(archive.take_back_message(chat, "read").unwrap());
++        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 1);
++        assert!(archive.take_back_message(chat, "unread").unwrap());
++        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 0);
++        assert!(!archive.take_back_message(chat, "unread").unwrap());
++        assert!(!archive.message_removed(chat, "unread").unwrap());
++
++        // One that came in the second of the last read message is unread.
++        for id in ["read", "same second"] {
++            archive
++                .insert_message(&super::super::tests::message(chat, id, 300, false), None)
++                .unwrap();
++            if id == "read" {
++                archive.mark_read_to(chat, id).unwrap();
++            }
++        }
++        archive.set_unread(chat, 1).unwrap();
++        assert!(archive.take_back_message(chat, "read").unwrap());
++        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 1);
++        assert!(archive.take_back_message(chat, "same second").unwrap());
++        assert_eq!(archive.chat(chat).unwrap().unwrap().unread, 0);
++    }
++}
+diff --git a/src/archive/receipts.rs b/src/archive/receipts.rs
+index 4711a19..a1d17cb 100644
+--- a/src/archive/receipts.rs
++++ b/src/archive/receipts.rs
+@@ -331,6 +331,11 @@ impl Archive {
+              WHERE NOT EXISTS (
+                  SELECT 1 FROM messages m WHERE m.chat = group_receipts.chat AND m.id = group_receipts.id
+              )
++             -- Patched build: ours that are not posted yet are still coming.
++             AND NOT EXISTS (
++                 SELECT 1 FROM scheduled_messages s
++                 WHERE s.chat = group_receipts.chat AND s.id = group_receipts.id
++             )
+              AND COALESCE(delivered_at, read_at, played_at, 0) < ?1",
+             params![crate::util::now() - 24 * 60 * 60],
+         )?;
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 456dd4d..8a08a42 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -52,6 +52,8 @@ mod device_store;
+ mod disappearing;
+ mod download_folders;
+ mod early_events;
++/// Patched build.
++mod envelopes;
+ mod history_ids;
+ // Patched build: names a file manager reads.
+ mod file_names;
+@@ -1621,6 +1623,7 @@ pub async fn run(
+         catch_up: None,
+         quote_recovery: Default::default(),
+         resends: Default::default(),
++        envelopes: Default::default(),
+         raw_nodes: None,
+         forward_queue: None,
+     };
+@@ -1779,6 +1782,8 @@ pub async fn run(
+                 worker.file_leftover_arrivals();
+                 // Patched build: quoted messages the archive lacks.
+                 worker.pump_quote_recovery();
++                // Patched build: scheduled messages that never opened.
++                worker.pump_envelopes();
+                 worker.expire_timer_acks();
+                 worker.check_unanswered(Instant::now());
+                 worker.prune_waiting_receipts();
+@@ -2271,6 +2276,8 @@ struct Worker {
+     /// Patched build: messages their sender sent again, read off the raw
+     /// stanza. See `resends`.
+     resends: Arc<resends::Resends>,
++    /// Patched build: messages scheduled in WhatsApp and not posted yet.
++    envelopes: envelopes::State,
+     /// Patched build: keeps the library handing over raw stanzas.
+     raw_nodes: Option<whatsapp_rust::RawNodeLease>,
+     /// Patched build: tells the stall guard the loop came round, and what
+@@ -2632,6 +2639,8 @@ struct ParsedChat {
+     reactions: Vec<HistoryReaction>,
+     clips: Vec<HistoryClip>,
+     pins: Vec<HistoryPin>,
++    /// Patched build: messages scheduled and not posted yet. See `envelopes`.
++    scheduled: Vec<envelopes::HistoryScheduled>,
+ }
+ 
+ /// A motion photo's clip from history, filed for its photo.
+@@ -2664,6 +2673,7 @@ struct HistoryDiagnostics {
+     standalone_pins: usize,
+     pin_metadata: usize,
+     pin_add_ons: usize,
++    scheduled: usize,
+ }
+ 
+ struct HistoryPollUpdate {
+@@ -3147,7 +3157,10 @@ impl Worker {
+     /// Whether the chat would not keep this message: it was deleted, or its
+     /// chat was cleared past it.
+     fn removed_from_chat(&self, chat: &str, id: &str, timestamp: i64) -> bool {
+-        self.predates_removal(chat, timestamp) || self.message_was_removed(chat, id)
++        // Patched build: one just posted is dated when it was due, which may be
++        // before the clear. It still comes, as on WhatsApp. See `envelopes`.
++        (!self.envelopes.just_due && self.predates_removal(chat, timestamp))
++            || self.message_was_removed(chat, id)
+     }
+ 
+     fn emit_chats(&mut self) {
+@@ -5566,6 +5579,9 @@ impl Worker {
+                 // Patched build: see `catch_up`.
+                 self.catch_up_filed(batch.messages.len());
+             }
++            // Patched build: see `envelopes`.
++            E::ScheduledMessageRevealed(revealed) => self.envelopes_revealed(revealed),
++            E::ScheduledMessagePosted(posted) => self.envelopes_posted(posted),
+             E::UndecryptableMessage(undecryptable) => {
+                 self.resolve_lid_chat(&undecryptable.info.source.chat).await;
+                 self.ingest_undecryptable(
+@@ -6732,6 +6748,12 @@ impl Worker {
+             let _ = self.archive.set_ephemeral(&chat, expiration, 0);
+         }
+ 
++        // Patched build: a scheduled message's envelope is not a message. It
++        // waits in the archive until it is posted. See `envelopes`.
++        if self.hold_envelope(message, info, &chat, &sender) {
++            return;
++        }
++
+         if let Some(protocol) = base.protocol_message.as_option() {
+             use wa::message::protocol_message::Type;
+             if protocol.r#type == Some(Type::EPHEMERAL_SETTING) {
+@@ -6783,8 +6805,12 @@ impl Worker {
+             let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone()) else {
+                 return;
+             };
++            // Patched build: one that is not posted yet. See `envelopes`.
++            if self.withdraw_envelope(&chat, &target, &sender, info, protocol.r#type) {
++                return;
++            }
+             match protocol.r#type {
+-                Some(Type::REVOKE) => {
++                Some(Type::REVOKE | Type::MESSAGE_UNSCHEDULE) => {
+                     let old = self.archive.message(&chat, &target).ok().flatten();
+                     // Patched build: keep what others delete for everyone.
+                     if let Some(kept) = old.as_ref().filter(|old| crate::kept_revokes::keeps(old)) {
+@@ -7433,6 +7459,11 @@ impl Worker {
+         if unavailable == wa_events::UnavailableType::Bot {
+             self.recover_wasa_roots_on_bot_failure();
+         }
++        // Patched build: a scheduled message comes marked the same way as the
++        // traffic below, and still shows once it is posted. See `envelopes`.
++        if self.hold_unreadable_envelope(info) {
++            return;
++        }
+         // The sender marks internal traffic, such as reactions and protocol
+         // messages, as not worth a placeholder.
+         if info.source.chat.is_status_broadcast() || mode == wa_events::DecryptFailMode::Hide {
+@@ -7738,10 +7769,13 @@ impl Worker {
+                 .flatten()
+                 // A new live message may share the read message's second. Its
+                 // distinct id already passed the duplicate check above.
+-                .is_none_or(|through| message.timestamp >= through);
++                // Patched build: nor does what was read cover one just posted.
++                .is_none_or(|through| message.timestamp >= through || self.envelopes.just_due);
+         if unread {
+             let _ = self.archive.bump_unread(&chat);
+         } else if message.from_me
++            // Patched build: one scheduled earlier does not show we read.
++            && !self.envelopes.posting
+             && matches!(
+                 message.status,
+                 Delivery::Sent | Delivery::Delivered | Delivery::Read | Delivery::Played
+@@ -7763,7 +7797,14 @@ impl Worker {
+         // history's quiet window notifies. A message delayed in that window
+         // still ends the dots.
+         let notify = unread && !self.syncing;
+-        let incoming = (is_new && !stored.from_me).then(|| stored.clone());
++        let mut incoming = (is_new && !stored.from_me).then(|| stored.clone());
++        // Patched build: one posted a little late is no old news. The chat
++        // keeps the time it was due.
++        if self.envelopes.just_due
++            && let Some(message) = &mut incoming
++        {
++            message.timestamp = crate::util::now();
++        }
+         self.emit(Event::Messages {
+             chat: chat.clone(),
+             messages: vec![stored],
+@@ -8485,6 +8526,8 @@ impl Worker {
+                     media_changed_in.insert(id.clone());
+                 }
+                 self.revoke_here(&id, &revoked);
++                // Patched build: see `envelopes`.
++                self.drop_envelope(&id, &revoked);
+             }
+             for clip in chat.clips {
+                 let sender = if clip.from_me {
+@@ -8497,6 +8540,10 @@ impl Worker {
+                 };
+                 self.file_motion_clip(&id, &clip.parent, &sender, &clip.raw);
+             }
++            // Patched build: see `envelopes`.
++            for entry in chat.scheduled {
++                self.hold_history_envelope(&id, entry);
++            }
+             if (metadata || existing.is_none())
+                 && let Some(snapshot_unread) = chat.unread
+             {
+@@ -14541,6 +14588,10 @@ impl Worker {
+                 revoked |= matches!(old.content, Content::Revoked);
+             }
+         }
++        // Patched build: a scheduled message deleted before it was posted.
++        for alias in &aliases {
++            self.drop_envelope(alias, id);
++        }
+         let files = self
+             .archive
+             .files_only_in(&aliases, id)
+@@ -17172,6 +17223,7 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
+         })
+     };
+     if base.album_message.is_set()
++        || envelopes::is_envelope(base)
+         || motion_photo_child(base)
+         || hd_copy(base)
+         || group_status_mention(base)
+@@ -18596,6 +18648,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
+     let mut reactions = Vec::new();
+     let mut clips = Vec::new();
+     let mut pins = Vec::new();
++    let mut scheduled = Vec::new();
+     let mut newest = 0;
+     for entry in &conversation.messages {
+         let Some(info) = entry.message.as_option() else {
+@@ -18610,6 +18663,13 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
+             diagnostics.missing_key += 1;
+             continue;
+         };
++        // Patched build: one not posted yet is no message, and does not date
++        // the chat. See `envelopes`.
++        if let Some(entry) = envelopes::from_history(info, key, &id) {
++            diagnostics.scheduled += 1;
++            scheduled.push(entry);
++            continue;
++        }
+         let Some(original) = info.message.as_option() else {
+             read_attached_history_pins(info, &id, &mut diagnostics, &mut pins);
+             // A missed call the phone filed as a bare notice.
+@@ -18974,6 +19034,7 @@ fn parse_conversation(conversation: wa::Conversation) -> ParsedChat {
+         });
+     ParsedChat {
+         diagnostics,
++        scheduled,
+         id: conversation.id.clone(),
+         name: non_empty(&conversation.display_name).or_else(|| non_empty(&conversation.name)),
+         unread: conversation.unread_count,
+@@ -26974,6 +27035,7 @@ mod receipt_tests {
+             catch_up: None,
+             quote_recovery: Default::default(),
+             resends: Default::default(),
++            envelopes: Default::default(),
+             raw_nodes: None,
+             forward_queue: None,
+         };
+@@ -34792,6 +34854,7 @@ mod chat_removal_tests {
+                 poll_updates: Vec::new(),
+                 reactions: Vec::new(),
+                 pins: Vec::new(),
++                scheduled: Vec::new(),
+             }],
+             push_names: Vec::new(),
+             lids: Vec::new(),
+diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
+index 5f11e62..a162c3d 100644
+--- a/src/backend/worker/arrivals.rs
++++ b/src/backend/worker/arrivals.rs
+@@ -8,10 +8,12 @@ use serde::{Deserialize, Serialize};
+ use whatsapp_rust::InboundDurabilityHook;
+ use whatsapp_rust::prelude::{Client, Jid, wa};
+ use whatsapp_rust::types::events as wa_events;
+-use whatsapp_rust::types::message::{AddressingMode, EncMediaType, MessageInfo, MessageSource};
++use whatsapp_rust::types::message::{
++    AddressingMode, EncMediaType, MessageInfo, MessageSource, MsgMetaInfo,
++};
+ use whatsapp_rust::waproto::protobuf::Message as _;
+ 
+-use super::{LinkStatus, Worker};
++use super::{LinkStatus, Worker, envelopes};
+ use crate::archive::arrivals::{Arrivals, Kept, Key};
+ 
+ /// How long what an earlier run left waits for the link before it is filed
+@@ -69,6 +71,9 @@ struct Envelope {
+     /// The phone sent it again on request (`unavailable_request_id`).
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     resent: Option<String>,
++    /// What a message scheduled for later says of itself (see `envelopes`).
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    schedule: Option<envelopes::KeptSchedule>,
+ }
+ 
+ impl Envelope {
+@@ -89,6 +94,7 @@ impl Envelope {
+             push_name: info.push_name.to_string(),
+             media_type: info.media_type.clone(),
+             resent: info.unavailable_request_id.clone(),
++            schedule: envelopes::KeptSchedule::of(info),
+         }
+     }
+ 
+@@ -110,6 +116,12 @@ impl Envelope {
+             push_name: self.push_name.as_str().into(),
+             media_type: self.media_type,
+             unavailable_request_id: self.resent,
++            meta_info: self.schedule.map(|schedule| {
++                Box::new(MsgMetaInfo {
++                    scheduled: Some(Box::new(schedule.metadata())),
++                    ..Default::default()
++                })
++            }),
+             // Filed late, as an offline delivery is: the phone may hold
+             // votes for it already, so it sets no empty poll baseline.
+             is_offline: true,
+@@ -139,13 +151,14 @@ fn kept_of(messages: &[wa_events::InboundMessage]) -> Vec<Kept> {
+         .collect()
+ }
+ 
+-/// Keeps the messages `event` brings before the worker's queue holds them.
+-/// Called by the protocol's event handler, outside the worker.
++/// Keeps the messages `event` brings, or the reveal of a scheduled one, before
++/// the worker's queue holds them. Called by the protocol's event handler,
++/// outside the worker.
+ pub(super) fn keep(store: &Arrivals, event: &wa_events::Event) {
+-    let wa_events::Event::Messages(batch) = event else {
+-        return;
++    let kept = match event {
++        wa_events::Event::Messages(batch) => kept_of(&batch.messages),
++        _ => envelopes::kept_notice(event).into_iter().collect(),
+     };
+-    let kept = kept_of(&batch.messages);
+     if let Err(error) = store.keep(&kept) {
+         log::warn!("could not keep {} arriving messages: {error:#}", kept.len());
+     }
+@@ -246,6 +259,8 @@ impl Worker {
+             self.arrivals
+                 .handled
+                 .extend(batch.messages.iter().map(|inbound| key_of(&inbound.info)));
++        } else {
++            self.arrivals.handled.extend(envelopes::notice_key(event));
+         }
+     }
+ 
+@@ -309,6 +324,10 @@ impl Worker {
+         let mut unreadable = 0;
+         let batched = self.open_batch();
+         for kept in leftovers {
++            if self.file_kept_notice(&kept) {
++                keys.push(kept.key);
++                continue;
++            }
+             let message = wa::Message::decode_from_slice(&kept.message);
+             let envelope = serde_json::from_str::<Envelope>(&kept.info);
+             match (message, envelope) {
+diff --git a/src/backend/worker/envelopes.rs b/src/backend/worker/envelopes.rs
+new file mode 100644
+index 0000000..9b4eae7
+--- /dev/null
++++ b/src/backend/worker/envelopes.rs
+@@ -0,0 +1,2441 @@
++//! Patched build: carries upstream PR #1621 (issue #1614), with changes.
++//!
++//! Scheduled messages: envelopes kept off the chat until WhatsApp reveals them.
++//!
++//! WhatsApp sends a scheduled message as an encrypted envelope, and a separate
++//! notification later carries the key that opens it. The envelope is not a
++//! message of its own: it waits in the archive, invisible, and is filed under
++//! its own id, sender and time when the reveal arrives. Our own scheduled
++//! messages are held the same way and shown once the phone reports them posted.
++//!
++//! Nothing here sends, schedules, or cancels anything: the protocol side of
++//! scheduling belongs to WhatsApp Web and the phone. ZapFast's own send-later
++//! queue is `crate::scheduled`, which has nothing to do with these.
++//!
++//! An envelope counts as filed for `arrivals` once it is held here, and the
++//! reveals are kept there as messages are, since WhatsApp sends each only once.
++
++use std::sync::Arc;
++use std::time::{Duration, Instant};
++
++use serde::{Deserialize, Serialize};
++use whatsapp_rust::prelude::{Jid, wa};
++use whatsapp_rust::types::events as wa_events;
++use whatsapp_rust::types::events::{ScheduledMessagePosted, ScheduledMessageRevealed};
++use whatsapp_rust::types::message::{EditAttribute, MessageInfo, MessageSource};
++use whatsapp_rust::wacore::time::from_secs_or_now;
++use whatsapp_rust::wacore_binary::jid::JidExt;
++use whatsapp_rust::waproto::protobuf::Message as _;
++use whatsapp_rust::{ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey};
++
++use crate::archive::arrivals::{Kept, Key};
++use crate::archive::{ScheduledEnvelope, ScheduledKey};
++use crate::model::{Content, Message};
++
++use super::{BaseMessage as _, Event, Worker, classify, ensure_message_secret, non_empty};
++
++/// How often what never opened is looked through (`Worker::pump_envelopes`).
++const TIDY_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
++
++/// How many seconds past its time a message may be posted and still be news.
++const JUST_DUE: i64 = 10 * 60;
++
++#[derive(Default)]
++pub(super) struct State {
++    /// A posted message is being filed. One of ours was written earlier, so
++    /// unlike a message we just sent it does not show the chat was read.
++    pub(super) posting: bool,
++    /// The one being filed is being posted right now, if a little after its
++    /// time. It is dated when it was due, and still new: unread, announced and
++    /// not cleared with what the chat held before.
++    pub(super) just_due: bool,
++    tidied: Option<Instant>,
++}
++
++/// A scheduled message from history, which is not a message of its own: its
++/// envelope, or only the key of one the phone still holds.
++pub(super) struct HistoryScheduled {
++    id: String,
++    sender: Option<String>,
++    from_me: bool,
++    timestamp: i64,
++    push_name: Option<String>,
++    /// The envelope's protobuf; `None` when history carried only its key.
++    raw: Option<Vec<u8>>,
++    reveal_key_id: String,
++    reveal_key: Option<Vec<u8>>,
++    scheduled_at: Option<i64>,
++}
++
++/// The scheduled message a history entry holds, which is not posted yet, so
++/// the entry files no message and does not date the chat.
++pub(super) fn from_history(
++    info: &wa::WebMessageInfo,
++    key: &wa::MessageKey,
++    id: &str,
++) -> Option<HistoryScheduled> {
++    use wa::web_message_info::StubType;
++    // Only our own say when they are due and carry their key.
++    let metadata = ScheduledMessageMetadata::from_history(info);
++    let message = info.message.as_option();
++    let envelope = message.and_then(ScheduledMessage::from_message);
++    let metadata = metadata.filter(|metadata| {
++        envelope.is_none_or(|envelope| envelope.reveal_key_id() == metadata.reveal_key_id.as_str())
++    });
++    let reveal_key_id = match (&envelope, &metadata, message) {
++        (Some(envelope), _, _) => envelope.reveal_key_id().to_owned(),
++        // One of ours still scheduled on the phone comes open, beside the
++        // schedule that says it has not gone out. The phone drops that once it
++        // has, and WhatsApp Web hides the message until then too.
++        (None, Some(metadata), Some(message)) if is_content(message) => {
++            metadata.reveal_key_id.to_string()
++        }
++        // Or history names only its key, and its envelope comes later.
++        (None, Some(metadata), None)
++            if info.message_stub_type == Some(StubType::SCHEDULED_MESSAGE_CREATED) =>
++        {
++            metadata.reveal_key_id.to_string()
++        }
++        _ => return None,
++    };
++    Some(HistoryScheduled {
++        id: id.to_owned(),
++        sender: info
++            .participant
++            .clone()
++            .or_else(|| key.participant.clone())
++            .filter(|sender| !sender.is_empty())
++            .or_else(|| key.remote_jid.clone()),
++        from_me: key.from_me.unwrap_or(false),
++        timestamp: info.message_timestamp.unwrap_or(0) as i64,
++        push_name: non_empty(&info.push_name),
++        raw: message.map(|message| {
++            ensure_message_secret(message.encode_to_vec(), info.message_secret.as_deref())
++        }),
++        reveal_key_id,
++        reveal_key: metadata.as_ref().and_then(key_bytes),
++        scheduled_at: metadata.map(|metadata| u64_to_seconds(metadata.scheduled_at)),
++    })
++}
++
++/// A scheduled message on its way into the archive.
++struct Held {
++    chat: String,
++    id: Option<String>,
++    reveal_key_id: String,
++    sender: String,
++    from_me: bool,
++    timestamp: i64,
++    /// Unix seconds it is meant to be posted, `0` when it did not say.
++    scheduled_at: i64,
++    sender_name: Option<String>,
++    /// The envelope's protobuf; `None` when only its key arrived, and empty
++    /// when this device could not read it.
++    raw: Option<Vec<u8>>,
++    /// The key that opens it, which only our own messages carry.
++    key: Option<Vec<u8>>,
++}
++
++impl Worker {
++    /// Holds a scheduled message's envelope off the chat. True when the
++    /// message was one, so the caller files nothing for it.
++    pub(super) fn hold_envelope(
++        &mut self,
++        message: &wa::Message,
++        info: &MessageInfo,
++        chat: &str,
++        sender: &str,
++    ) -> bool {
++        let Some(envelope) = ScheduledMessage::from_message(message) else {
++            return self.hold_open_copy(message, info, chat, sender);
++        };
++        // Our own message carries the key it will be opened with. It is held,
++        // not used yet: the phone has not posted it.
++        let schedule = schedule_of(info)
++            .filter(|schedule| schedule.reveal_key_id.as_str() == envelope.reveal_key_id());
++        self.keep_envelope(held(
++            info,
++            chat,
++            sender,
++            envelope.reveal_key_id(),
++            schedule,
++            message.encode_to_vec(),
++        ));
++        true
++    }
++
++    /// Holds a scheduled message this device could not read, which waits
++    /// without a "Waiting for this message" row until it is posted. The phone
++    /// is asked for it meanwhile, except in a direct chat. True when it was
++    /// one.
++    ///
++    /// In practice it is one of ours: other people's stanzas do not say that
++    /// they hold a scheduled message, and those are asked for again anyway.
++    pub(super) fn hold_unreadable_envelope(&mut self, info: &MessageInfo) -> bool {
++        let Some(schedule) = schedule_of(info).filter(|_| !info.source.chat.is_status_broadcast())
++        else {
++            return false;
++        };
++        let Some(chat) = self.message_chat(info) else {
++            return false;
++        };
++        let sender = if info.source.is_from_me {
++            self.me()
++        } else {
++            self.canonical(&info.source.sender)
++        };
++        let reveal_key_id = schedule.reveal_key_id.as_str();
++        self.keep_envelope(held(
++            info,
++            &chat,
++            &sender,
++            reveal_key_id,
++            Some(schedule),
++            Vec::new(),
++        ));
++        true
++    }
++
++    /// Takes the phone's own copy of a scheduled message this device could not
++    /// read. The phone holds it open: one of ours from the moment it is
++    /// scheduled, someone else's only once it is posted.
++    fn hold_open_copy(
++        &mut self,
++        message: &wa::Message,
++        info: &MessageInfo,
++        chat: &str,
++        sender: &str,
++    ) -> bool {
++        if info.unavailable_request_id.is_none() || !is_content(message) {
++            return false;
++        }
++        let Ok(Some(mut envelope)) = self.archive.scheduled_envelope(chat, &info.id) else {
++            // Nothing waits for it, but one of ours comes with the details of
++            // the stanza that failed, which say that it is scheduled. It may
++            // have been withdrawn since.
++            let Some(schedule) = schedule_of(info).filter(|_| info.source.is_from_me) else {
++                return false;
++            };
++            self.keep_envelope(held(
++                info,
++                chat,
++                sender,
++                schedule.reveal_key_id.as_str(),
++                Some(schedule),
++                message.encode_to_vec(),
++            ));
++            return true;
++        };
++        envelope.raw = message.encode_to_vec();
++        if let Err(error) = self.archive.save_scheduled_envelope(&envelope) {
++            log::warn!("could not keep a scheduled message: {error}");
++            return false;
++        }
++        if !envelope.from_me || self.envelope_is_revealed(&envelope.reveal_key_id) {
++            self.mark_revealed(&envelope.reveal_key_id);
++            self.open_envelopes(&envelope.reveal_key_id, None, None);
++        }
++        true
++    }
++
++    /// Holds a scheduled message a history chunk carried: its envelope, or only
++    /// the key of one the phone still holds.
++    pub(super) fn hold_history_envelope(&mut self, chat: &str, entry: HistoryScheduled) {
++        let sender = if entry.from_me {
++            self.me()
++        } else {
++            entry
++                .sender
++                .as_deref()
++                .map(|sender| self.canonical_str(sender))
++                .unwrap_or_else(|| chat.to_owned())
++        };
++        let id = entry.raw.is_some().then_some(entry.id);
++        self.keep_envelope(Held {
++            chat: chat.to_owned(),
++            id,
++            reveal_key_id: entry.reveal_key_id,
++            sender,
++            from_me: entry.from_me,
++            timestamp: entry.timestamp,
++            scheduled_at: entry.scheduled_at.unwrap_or(0),
++            sender_name: entry.push_name,
++            raw: entry.raw,
++            key: entry.reveal_key,
++        });
++    }
++
++    fn keep_envelope(&mut self, held: Held) {
++        let revealed = self.envelope_is_revealed(&held.reveal_key_id);
++        match &held.id {
++            Some(id) => {
++                // A message withdrawn, or deleted on the phone, before it was
++                // posted is gone, not pending, so no key of it is kept either.
++                if self.message_was_removed(&held.chat, id) {
++                    return;
++                }
++                match self.archive.message(&held.chat, id) {
++                    // Delivered again after its message was filed, or deleted
++                    // for everyone since: nothing to wait for. The message is
++                    // asked about, not the key, which may open several.
++                    Ok(Some(row)) if !row.content.is_placeholder() => return,
++                    // Its place was taken before it was known for a scheduled
++                    // message, by "Waiting for this message" say.
++                    Ok(Some(_)) if !revealed => self.take_back(&held.chat, id),
++                    _ => {}
++                }
++            }
++            // Only a key, whose message was filed since.
++            None if self.envelope_is_settled(&held.reveal_key_id) => return,
++            None => {}
++        }
++        if let Some(key) = &held.key
++            && let Err(error) = self.archive.save_scheduled_key(&ScheduledKey {
++                reveal_key_id: held.reveal_key_id.clone(),
++                chat: Some(held.chat.clone()),
++                scheduled_at: held.scheduled_at,
++                key: key.clone(),
++            })
++        {
++            log::warn!("could not keep a scheduled message's key: {error}");
++        }
++        let (Some(id), Some(raw)) = (held.id, held.raw) else {
++            return;
++        };
++        let envelope = ScheduledEnvelope {
++            chat: held.chat,
++            id,
++            reveal_key_id: held.reveal_key_id,
++            sender: held.sender,
++            from_me: held.from_me,
++            timestamp: held.timestamp,
++            scheduled_at: held.scheduled_at,
++            sender_name: held.sender_name,
++            raw,
++        };
++        if let Err(error) = self.archive.save_scheduled_envelope(&envelope) {
++            log::warn!("could not keep a scheduled message: {error}");
++            return;
++        }
++        // The reveal may have arrived before its envelope, and then waits in
++        // the archive for it. One of ours waits for the phone to report it
++        // posted instead, even though its key is here.
++        if revealed
++            && !self.open_envelopes(&envelope.reveal_key_id, None, None)
++            && matches!(
++                self.archive.scheduled_key(&envelope.reveal_key_id),
++                Ok(None)
++            )
++            && self.envelope_is_settled(&envelope.reveal_key_id)
++        {
++            // Its key opened another message and is forgotten, so this one,
++            // posted as well, can only be read on the phone.
++            let at = self.posted_at(&envelope, None);
++            self.file_unreadable(&envelope, at);
++        }
++    }
++
++    /// Opens the message a reveal notification carries, if its envelope is
++    /// here, and files it as an ordinary message.
++    pub(super) fn envelopes_revealed(&mut self, revealed: &ScheduledMessageRevealed) {
++        let reveal_key_id = revealed.reveal_key_id.as_str();
++        let waiting = self
++            .archive
++            .scheduled_envelopes_for(reveal_key_id)
++            .is_ok_and(|envelopes| !envelopes.is_empty());
++        if !waiting && self.envelope_is_settled(reveal_key_id) {
++            // The message is already in the chat: a repeated notification.
++            return;
++        }
++        // Its envelope is opened now, or as soon as it arrives. One this key
++        // does not open keeps waiting for a reveal that does.
++        self.mark_revealed(reveal_key_id);
++        let at = revealed
++            .scheduled_at
++            .map(u64_to_seconds)
++            .filter(|&at| at > 0);
++        let chat = revealed.chat.as_ref().map(|jid| self.canonical(jid));
++        let key = revealed.reveal_key.as_bytes().to_vec();
++        let mut opened = self.open_envelopes(reveal_key_id, Some(&key), at);
++        if !opened && let Some(chat) = &chat {
++            // An older build may have shown the envelope as an unsupported
++            // message, whose row the real message can replace.
++            opened = self.open_unsupported(chat, reveal_key_id, &key, at);
++        }
++        if opened && self.envelope_is_settled(reveal_key_id) {
++            return;
++        }
++        // One of ours keeps the key it came with, tried above as well.
++        if waiting && matches!(self.archive.scheduled_key(reveal_key_id), Ok(Some(_))) {
++            return;
++        }
++        // It waits for its envelope. None comes for one withdrawn, whose key
++        // goes after a month, as in WhatsApp Web's store of orphan keys.
++        if let Err(error) = self.archive.save_scheduled_key(&ScheduledKey {
++            reveal_key_id: reveal_key_id.to_owned(),
++            chat,
++            scheduled_at: at.unwrap_or(0),
++            key,
++        }) {
++            log::warn!("could not keep a scheduled message's key: {error}");
++        }
++    }
++
++    /// Shows one of our own scheduled messages once the phone reports that it
++    /// went out. A failure is not a sent message: nothing appears.
++    ///
++    /// One of ours that an older build showed as unsupported, and that posts
++    /// after the update, stays so: that build dropped its key, and unlike a
++    /// reveal a post brings none.
++    pub(super) fn envelopes_posted(&mut self, posted: &ScheduledMessagePosted) {
++        if !posted.was_posted() {
++            log::debug!("a scheduled message was not posted; it stays hidden");
++            return;
++        }
++        let reveal_key_id = posted.reveal_key_id.as_str();
++        self.mark_revealed(reveal_key_id);
++        // Without its key or its envelope it opens when they come, with a
++        // reveal or with our own envelope.
++        self.open_envelopes(reveal_key_id, None, None);
++    }
++
++    /// Opens and files every envelope held for a reveal key id, with `key` or
++    /// the one kept, and says whether any was. One no key opens stays pending.
++    ///
++    /// The chat a notification names is not compared: it may be the privacy id
++    /// of one filed under its number, and a key opens only what it sealed.
++    fn open_envelopes(&mut self, reveal_key_id: &str, key: Option<&[u8]>, at: Option<i64>) -> bool {
++        let envelopes = match self.archive.scheduled_envelopes_for(reveal_key_id) {
++            Ok(envelopes) => envelopes,
++            Err(error) => {
++                log::warn!("could not read the scheduled messages waiting here: {error}");
++                return false;
++            }
++        };
++        if envelopes.is_empty() {
++            return false;
++        }
++        let kept = self.archive.scheduled_key(reveal_key_id).ok().flatten();
++        let keys: Vec<ScheduledRevealKey> = key
++            .into_iter()
++            .chain(kept.as_ref().map(|kept| kept.key.as_slice()))
++            .filter_map(reveal_key)
++            .collect();
++        if key.is_some() && keys.is_empty() {
++            log::warn!("a scheduled message revealed an unusable key");
++        }
++        let (mut filed, mut left, mut sealed) = (0, 0, 0);
++        for envelope in envelopes {
++            let at = self.posted_at(&envelope, at);
++            match open_envelope(&envelope.raw, &keys) {
++                Opened::Message(message) => {
++                    if !self.file_envelope(&envelope, *message, at) {
++                        left += 1;
++                        continue;
++                    }
++                    if let Err(error) = self
++                        .archive
++                        .delete_scheduled_envelope(&envelope.chat, &envelope.id)
++                    {
++                        log::warn!("could not clear a scheduled message: {error}");
++                    }
++                    filed += 1;
++                }
++                // Posted, and still not readable here. The envelope stays for
++                // the copy its sender may send again.
++                Opened::Unreadable => {
++                    self.file_unreadable(&envelope, at);
++                    left += 1;
++                }
++                Opened::Sealed => sealed += 1,
++            }
++        }
++        if sealed > 0 && !keys.is_empty() {
++            // Counts only: no ids, no keys.
++            log::warn!("{sealed} scheduled messages could not be opened by their reveal");
++        }
++        if filed > 0 && left == 0 {
++            if let Err(error) = self.archive.mark_scheduled_filed(reveal_key_id) {
++                log::warn!("could not settle a scheduled message: {error}");
++            }
++            self.forget_key(reveal_key_id);
++        }
++        filed > 0
++    }
++
++    /// When a message was posted: the time the notification names, else the
++    /// one it was scheduled for, else when WhatsApp said it was posted.
++    fn posted_at(&self, envelope: &ScheduledEnvelope, told: Option<i64>) -> i64 {
++        let known = |at: &i64| *at > 0;
++        told.filter(known)
++            .or_else(|| {
++                let kept = self.archive.scheduled_key(&envelope.reveal_key_id);
++                kept.ok()
++                    .flatten()
++                    .map(|key| key.scheduled_at)
++                    .filter(known)
++            })
++            .or_else(|| Some(envelope.scheduled_at).filter(known))
++            .or_else(|| {
++                let revealed = self.archive.scheduled_revealed_at(&envelope.reveal_key_id);
++                revealed.ok().flatten()
++            })
++            .unwrap_or_else(crate::util::now)
++    }
++
++    /// A deletion for everyone, or a cancelled schedule, of a message that is
++    /// not posted yet: it goes, and nothing shows that it was there. This
++    /// build keeps what others delete, but only what was in the chat. Its
++    /// sender withdraws it, and a group's admins may delete it.
++    ///
++    /// Returns whether the caller has nothing left to do. A schedule cancelled
++    /// after the message went out deletes it for everyone, as on WhatsApp.
++    pub(super) fn withdraw_envelope(
++        &mut self,
++        chat: &str,
++        id: &str,
++        sender: &str,
++        info: &MessageInfo,
++        kind: Option<wa::message::protocol_message::Type>,
++    ) -> bool {
++        use wa::message::protocol_message::Type;
++        let cancelled = match kind {
++            Some(Type::REVOKE) => false,
++            Some(Type::MESSAGE_UNSCHEDULE) => true,
++            _ => return false,
++        };
++        let row = self.archive.message(chat, id).ok().flatten();
++        let waiting = self
++            .waiting_envelope(chat, id, row.as_ref())
++            // Posted, only not readable here yet.
++            .filter(|(_, reveal_key_id)| {
++                row.is_none() || !self.envelope_is_revealed(reveal_key_id)
++            });
++        let Some((owner, _)) = waiting else {
++            return cancelled && row.is_none_or(|row| self.canonical_str(&row.sender) != sender);
++        };
++        let by_admin = || {
++            // The server passes this mark on from admins only.
++            info.edit == EditAttribute::AdminRevoke
++                || self
++                    .archive
++                    .chat(chat)
++                    .ok()
++                    .flatten()
++                    .is_some_and(|chat| chat.is_group_admin(sender))
++        };
++        if owner == sender || (!cancelled && by_admin()) {
++            self.drop_envelope(chat, id);
++            if row.is_some() {
++                self.take_back(chat, id);
++            }
++        }
++        true
++    }
++
++    /// Who scheduled the message waiting under this id, and its reveal key id.
++    /// `row` is what the chat shows there: an older build put the envelope
++    /// itself in it, as unsupported.
++    fn waiting_envelope(
++        &self,
++        chat: &str,
++        id: &str,
++        row: Option<&Message>,
++    ) -> Option<(String, String)> {
++        let (sender, reveal_key_id) = match self.archive.scheduled_envelope(chat, id) {
++            Ok(Some(envelope)) => (envelope.sender, envelope.reveal_key_id),
++            _ => {
++                let row = row.filter(|row| matches!(row.content, Content::Unsupported { .. }))?;
++                let raw = self.archive.raw(chat, id).ok().flatten()?;
++                let message = wa::Message::decode_from_slice(&raw).ok()?;
++                let envelope = ScheduledMessage::from_message(&message)?;
++                (row.sender.clone(), envelope.reveal_key_id().to_owned())
++            }
++        };
++        // Filed under a privacy id until its number was known.
++        Some((self.canonical_str(&sender), reveal_key_id))
++    }
++
++    /// Drops a scheduled message that was cancelled or deleted before it was
++    /// posted, with the key that would have opened it. Another copy of it does
++    /// not come in either, while others scheduled under its key id still do:
++    /// anyone who can read the envelope may have used that for one of theirs.
++    pub(super) fn drop_envelope(&mut self, chat: &str, id: &str) {
++        let row = self.archive.message(chat, id).ok().flatten();
++        let Some((_, reveal_key_id)) = self.waiting_envelope(chat, id, row.as_ref()) else {
++            return;
++        };
++        // A row that says it was deleted keeps other copies out by itself.
++        let deleted = row.is_some_and(|row| matches!(row.content, Content::Revoked));
++        let dropped = if deleted {
++            self.archive.delete_scheduled_envelope(chat, id)
++        } else {
++            self.archive.withdraw_scheduled_envelope(chat, id)
++        };
++        if let Err(error) = dropped {
++            log::warn!("could not drop a cancelled scheduled message: {error}");
++        }
++        // The key stays for another message it opens.
++        if self
++            .archive
++            .scheduled_envelopes_for(&reveal_key_id)
++            .is_ok_and(|others| others.is_empty())
++        {
++            self.forget_key(&reveal_key_id);
++        }
++    }
++
++    /// Files the message an envelope carried, as an ordinary message of the
++    /// chat: its content, media, quotes, mentions, unread count and
++    /// notification all come from the normal path. False when it could not be
++    /// stored and is to be tried again.
++    fn file_envelope(&mut self, envelope: &ScheduledEnvelope, inner: wa::Message, at: i64) -> bool {
++        let filed = self.post_envelope(envelope, inner, at);
++        // Its row, taken back, may have taken the envelope along.
++        if !filed && let Err(error) = self.archive.save_scheduled_envelope(envelope) {
++            log::warn!("could not keep a scheduled message: {error}");
++        }
++        filed
++    }
++
++    fn post_envelope(&mut self, envelope: &ScheduledEnvelope, inner: wa::Message, at: i64) -> bool {
++        let chat = self.canonical_str(&envelope.chat);
++        match self.archive.message(&chat, &envelope.id) {
++            // The phone's history brought it since, or it was deleted there.
++            Ok(Some(row)) if !row.content.is_placeholder() => return true,
++            // A row from before the post would keep its own time and be
++            // neither unread nor announced now. One filed at the post is
++            // only filled in.
++            Ok(Some(row)) if row.timestamp != at => self.take_back(&chat, &envelope.id),
++            Ok(_) => {}
++            Err(error) => {
++                log::warn!("could not file a scheduled message yet: {error}");
++                return false;
++            }
++        }
++        if !is_content(&inner) {
++            log::warn!("a scheduled message held nothing to show");
++            return true;
++        }
++        let Some(info) = posted_info(envelope, at) else {
++            log::warn!("a scheduled message named no chat to file its message in");
++            return true;
++        };
++        let shows = classify(&inner).is_some();
++        self.post(at, |worker| worker.ingest(&Arc::new(inner), &info));
++        !shows
++            || matches!(self.archive.message(&chat, &envelope.id), Ok(Some(_)))
++            || self.removed_from_chat(&chat, &envelope.id, at)
++    }
++
++    /// Files a message posted at `at` with `file`. WhatsApp too takes one as
++    /// new, whatever was read or cleared since it was due (`isNewMsg` and the
++    /// origin `scheduledMsgReveal` in its reveal handler). In a catch-up it is
++    /// judged by its time, as every other message there: what was read or
++    /// cleared on the phone meanwhile may be known here before it comes.
++    fn post(&mut self, at: i64, file: impl FnOnce(&mut Self)) {
++        self.envelopes.posting = true;
++        self.envelopes.just_due = !self.syncing
++            && self.catch_up.is_none()
++            && (0..=JUST_DUE).contains(&(crate::util::now() - at));
++        file(self);
++        self.envelopes.posting = false;
++        self.envelopes.just_due = false;
++    }
++
++    /// Files "Waiting for this message" for one that was posted and that this
++    /// device cannot read.
++    fn file_unreadable(&mut self, envelope: &ScheduledEnvelope, at: i64) {
++        let Some(info) = posted_info(envelope, at) else {
++            return;
++        };
++        self.post(at, |worker| {
++            worker.ingest_undecryptable(
++                &info,
++                wa_events::UnavailableType::Unknown,
++                wa_events::DecryptFailMode::Show,
++            );
++        });
++    }
++
++    /// Takes a row back out of its chat that a scheduled message left there
++    /// before it was posted, as if it had not come yet.
++    fn take_back(&mut self, chat: &str, id: &str) {
++        match self.archive.take_back_message(chat, id) {
++            Ok(true) => {
++                self.emit(Event::MessageDeleted {
++                    chat: chat.to_owned(),
++                    id: id.to_owned(),
++                });
++                self.emit_chat(chat);
++            }
++            Ok(false) => {}
++            Err(error) => log::warn!("could not take a scheduled message back: {error}"),
++        }
++    }
++
++    /// Replaces the unsupported row an older build showed for an envelope this
++    /// reveal opens (#1614). Only that chat's unsupported rows are read.
++    fn open_unsupported(
++        &mut self,
++        chat: &str,
++        reveal_key_id: &str,
++        key: &[u8],
++        at: Option<i64>,
++    ) -> bool {
++        let Ok(candidates) = self.archive.unsupported_messages(chat) else {
++            return false;
++        };
++        let Some(key) = reveal_key(key) else {
++            return false;
++        };
++        let mut opened = false;
++        for row in candidates {
++            let Some(inner) = open_envelope_with(&row.raw, &key, reveal_key_id) else {
++                continue;
++            };
++            let envelope = ScheduledEnvelope {
++                chat: chat.to_owned(),
++                id: row.id,
++                reveal_key_id: reveal_key_id.to_owned(),
++                sender: row.sender,
++                from_me: row.from_me,
++                timestamp: 0,
++                scheduled_at: 0,
++                sender_name: row.sender_name,
++                raw: row.raw,
++            };
++            let at = self.posted_at(&envelope, at);
++            self.take_back(chat, &envelope.id);
++            self.file_envelope(&envelope, inner, at);
++            opened = true;
++        }
++        if opened
++            && self
++                .archive
++                .scheduled_envelopes_for(reveal_key_id)
++                .is_ok_and(|left| left.is_empty())
++        {
++            if let Err(error) = self.archive.mark_scheduled_filed(reveal_key_id) {
++                log::warn!("could not settle a scheduled message: {error}");
++            }
++            self.forget_key(reveal_key_id);
++        }
++        opened
++    }
++
++    /// Whether nothing more is to come for this key id: its message is in the
++    /// chat.
++    fn envelope_is_settled(&self, reveal_key_id: &str) -> bool {
++        matches!(self.archive.scheduled_filed(reveal_key_id), Ok(true))
++    }
++
++    /// Whether WhatsApp has revealed or posted the message behind a key id.
++    fn envelope_is_revealed(&self, reveal_key_id: &str) -> bool {
++        matches!(self.archive.scheduled_revealed(reveal_key_id), Ok(true))
++    }
++
++    /// Records that WhatsApp revealed or posted the message.
++    fn mark_revealed(&self, reveal_key_id: &str) {
++        if let Err(error) = self.archive.mark_scheduled_revealed(reveal_key_id) {
++            log::warn!("could not settle a scheduled message: {error}");
++        }
++    }
++
++    /// Forgets the key that opened a message. The reveal key id is not a
++    /// secret; the key is, and does not outlive its use.
++    fn forget_key(&self, reveal_key_id: &str) {
++        if let Err(error) = self.archive.delete_scheduled_key(reveal_key_id) {
++            log::warn!("could not forget a scheduled message's key: {error}");
++        }
++    }
++
++    /// Runs on the five-second tick, and once a day drops what never opened
++    /// and tries again what could not be stored.
++    pub(super) fn pump_envelopes(&mut self) {
++        if self
++            .envelopes
++            .tidied
++            .is_some_and(|tidied| tidied.elapsed() < TIDY_EVERY)
++        {
++            return;
++        }
++        self.envelopes.tidied = Some(Instant::now());
++        match self.archive.drop_stale_scheduled(crate::util::now()) {
++            Ok(0) => {}
++            Ok(dropped) => {
++                log::info!("dropped {dropped} scheduled envelopes and keys that never met");
++            }
++            Err(error) => log::warn!("could not drop stale scheduled messages: {error}"),
++        }
++        match self.archive.scheduled_unfiled() {
++            Ok(unfiled) => {
++                for reveal_key_id in unfiled {
++                    self.open_envelopes(&reveal_key_id, None, None);
++                }
++            }
++            Err(error) => {
++                log::warn!("could not read the scheduled messages waiting here: {error}");
++            }
++        }
++    }
++
++    /// Handles a notification an earlier run left (see `kept_notice`). False
++    /// when `kept` is a message.
++    pub(super) fn file_kept_notice(&mut self, kept: &Kept) -> bool {
++        if kept.key.chat != NOTICE {
++            return false;
++        }
++        let reveal_key_id = kept.key.id.as_str();
++        if kept.key.sender == POST {
++            self.envelopes_posted(
++                &ScheduledMessagePosted::builder()
++                    .reveal_key_id(reveal_key_id.into())
++                    .status("SUCCESS".into())
++                    .build(),
++            );
++        } else if let (Some(key), Ok(notice)) = (
++            reveal_key(&kept.message),
++            serde_json::from_str::<Notice>(&kept.info),
++        ) {
++            self.envelopes_revealed(
++                &ScheduledMessageRevealed::builder()
++                    .reveal_key_id(reveal_key_id.into())
++                    .reveal_key(key)
++                    .maybe_chat(notice.chat)
++                    .maybe_scheduled_at(notice.at)
++                    .build(),
++            );
++        }
++        true
++    }
++}
++
++/// The schedule a message's stanza names, whose key only our own carry.
++fn schedule_of(info: &MessageInfo) -> Option<&ScheduledMessageMetadata> {
++    info.meta_info.as_deref()?.scheduled.as_deref()
++}
++
++fn key_bytes(schedule: &ScheduledMessageMetadata) -> Option<Vec<u8>> {
++    let key = schedule.reveal_key.as_ref()?;
++    Some(key.as_bytes().to_vec())
++}
++
++fn held(
++    info: &MessageInfo,
++    chat: &str,
++    sender: &str,
++    reveal_key_id: &str,
++    schedule: Option<&ScheduledMessageMetadata>,
++    raw: Vec<u8>,
++) -> Held {
++    let from_me = info.source.is_from_me;
++    Held {
++        chat: chat.to_owned(),
++        id: Some(info.id.to_string()),
++        reveal_key_id: reveal_key_id.to_owned(),
++        sender: sender.to_owned(),
++        from_me,
++        timestamp: info.timestamp.as_secs(),
++        scheduled_at: schedule.map_or(0, |schedule| u64_to_seconds(schedule.scheduled_at)),
++        sender_name: (!from_me && !info.push_name.is_empty()).then(|| info.push_name.to_string()),
++        raw: Some(raw),
++        key: schedule.and_then(key_bytes),
++    }
++}
++
++/// The envelope's own details, as those of a message that arrives at `at`.
++fn posted_info(envelope: &ScheduledEnvelope, at: i64) -> Option<MessageInfo> {
++    let chat = envelope.chat.parse::<Jid>().ok()?;
++    let sender = envelope.sender.parse::<Jid>().ok()?;
++    Some(MessageInfo {
++        id: envelope.id.as_str().into(),
++        source: MessageSource {
++            is_group: chat.is_group(),
++            chat,
++            sender,
++            is_from_me: envelope.from_me,
++            ..Default::default()
++        },
++        timestamp: from_secs_or_now(at),
++        push_name: envelope.sender_name.clone().unwrap_or_default().into(),
++        ..Default::default()
++    })
++}
++
++/// Whether `base` is a scheduled message's envelope. Any other conditional
++/// reveal is still shown as unsupported.
++pub(super) fn is_envelope(base: &wa::Message) -> bool {
++    use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
++    base.conditional_reveal_message
++        .as_option()
++        .is_some_and(|reveal| {
++            reveal.conditional_reveal_message_type
++                == Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE)
++        })
++}
++
++/// Whether a scheduled message may hold `message`: something to read, never
++/// what acts on other messages (a deletion, an edit, a vote, a pin, a live
++/// location's move), nor another envelope. WhatsApp takes only text, photos and
++/// videos from one, and the server checks who may delete what on the stanza,
++/// which it cannot do for one that comes sealed.
++fn is_content(message: &wa::Message) -> bool {
++    let base = message.base_message();
++    !(base.protocol_message.is_set()
++        || base.conditional_reveal_message.is_set()
++        || base.reaction_message.is_set()
++        || base.enc_reaction_message.is_set()
++        || base.secret_encrypted_message.is_set()
++        || base.poll_update_message.is_set()
++        || base.pin_in_chat_message.is_set()
++        || base.live_location_message.is_set())
++}
++
++fn u64_to_seconds(at: u64) -> i64 {
++    i64::try_from(at).unwrap_or(i64::MAX)
++}
++
++/// A reveal key from the bytes WhatsApp sent, which must be a whole key.
++fn reveal_key(bytes: &[u8]) -> Option<ScheduledRevealKey> {
++    <[u8; 32]>::try_from(bytes)
++        .ok()
++        .map(ScheduledRevealKey::from_bytes)
++}
++
++enum Opened {
++    Message(Box<wa::Message>),
++    /// No key here opens it.
++    Sealed,
++    /// The envelope itself could not be read.
++    Unreadable,
++}
++
++/// The message an envelope holds, once one of its reveal keys opens it.
++fn open_envelope(raw: &[u8], keys: &[ScheduledRevealKey]) -> Opened {
++    let Some(message) = (!raw.is_empty())
++        .then(|| wa::Message::decode_from_slice(raw).ok())
++        .flatten()
++    else {
++        return Opened::Unreadable;
++    };
++    let Some(envelope) = ScheduledMessage::from_message(&message) else {
++        // The phone's own copy, which comes open.
++        return Opened::Message(Box::new(message));
++    };
++    keys.iter()
++        .find_map(|key| envelope.open(key).ok())
++        .map_or(Opened::Sealed, |inner| Opened::Message(Box::new(inner)))
++}
++
++/// [`open_envelope`] for a given reveal, so a key cannot open another one.
++fn open_envelope_with(
++    raw: &[u8],
++    key: &ScheduledRevealKey,
++    reveal_key_id: &str,
++) -> Option<wa::Message> {
++    let message = wa::Message::decode_from_slice(raw).ok()?;
++    let envelope = ScheduledMessage::from_message(&message)?;
++    (envelope.reveal_key_id() == reveal_key_id)
++        .then(|| envelope.open(key).ok())
++        .flatten()
++}
++
++/// The schedule of an arriving message as `arrivals` keeps it: replayed
++/// without it, one of ours would have no key and never show.
++#[derive(PartialEq, Serialize, Deserialize)]
++pub(super) struct KeptSchedule {
++    id: String,
++    at: u64,
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    key: Option<[u8; 32]>,
++}
++
++impl std::fmt::Debug for KeptSchedule {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("KeptSchedule(..)")
++    }
++}
++
++impl KeptSchedule {
++    pub(super) fn of(info: &MessageInfo) -> Option<Self> {
++        let schedule = schedule_of(info)?;
++        Some(Self {
++            id: schedule.reveal_key_id.to_string(),
++            at: schedule.scheduled_at,
++            key: schedule.reveal_key.as_ref().map(|key| *key.as_bytes()),
++        })
++    }
++
++    pub(super) fn metadata(self) -> ScheduledMessageMetadata {
++        let key = ScheduledRevealKey::from_bytes(self.key.unwrap_or_default());
++        let mut metadata = ScheduledMessageMetadata::new(self.id, self.at, key);
++        if self.key.is_none() {
++            metadata.reveal_key = None;
++        }
++        metadata
++    }
++}
++
++/// The chat `arrivals` keeps notifications under, and the sender a post has.
++const NOTICE: &str = "scheduled";
++const REVEAL: &str = "reveal";
++const POST: &str = "post";
++
++/// What a reveal says beside its key.
++#[derive(Serialize, Deserialize)]
++struct Notice {
++    chat: Option<Jid>,
++    at: Option<u64>,
++}
++
++/// The key `arrivals` knows a reveal or a post by, or `None` for other events.
++pub(super) fn notice_key(event: &wa_events::Event) -> Option<Key> {
++    let (sender, id) = match event {
++        wa_events::Event::ScheduledMessageRevealed(revealed) => (REVEAL, &revealed.reveal_key_id),
++        wa_events::Event::ScheduledMessagePosted(posted) if posted.was_posted() => {
++            (POST, &posted.reveal_key_id)
++        }
++        _ => return None,
++    };
++    Some(Key {
++        chat: NOTICE.to_owned(),
++        sender: sender.to_owned(),
++        id: id.to_string(),
++    })
++}
++
++/// A reveal or a post as `arrivals` keeps it. WhatsApp sends each once, as it
++/// does a message, and without it the message never shows.
++pub(super) fn kept_notice(event: &wa_events::Event) -> Option<Kept> {
++    let key = notice_key(event)?;
++    let (info, message) = match event {
++        wa_events::Event::ScheduledMessageRevealed(revealed) => (
++            serde_json::to_string(&Notice {
++                chat: revealed.chat.clone(),
++                at: revealed.scheduled_at,
++            })
++            .ok()?,
++            revealed.reveal_key.as_bytes().to_vec(),
++        ),
++        _ => (String::new(), Vec::new()),
++    };
++    Some(Kept { key, info, message })
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::receipt_tests::{PEER, worker};
++    use super::*;
++    use crate::backend::Event;
++    use crate::model::Content;
++    use whatsapp_rust::prelude::MessageField;
++    use whatsapp_rust::types::events::ScheduledMessageRevealed;
++    use whatsapp_rust::wacore::scheduled::seal;
++
++    /// A time well inside every timestamp's range, and after the epoch.
++    const AT: i64 = 1_700_000_000;
++
++    /// An envelope holding `text`, with the key that opens it.
++    fn envelope(text: &str, reveal_key_id: &str) -> (wa::Message, ScheduledRevealKey) {
++        let mut inner = wa::Message::default();
++        inner.conversation = Some(text.to_owned());
++        let sealed =
++            seal(inner, reveal_key_id.to_owned(), &mut rand::rng()).expect("a sealed message");
++        (sealed.message, sealed.reveal_key)
++    }
++
++    fn info(id: &str, at: i64) -> MessageInfo {
++        MessageInfo {
++            id: id.into(),
++            source: MessageSource {
++                chat: PEER.parse().unwrap(),
++                sender: PEER.parse().unwrap(),
++                ..Default::default()
++            },
++            timestamp: whatsapp_rust::wacore::time::from_secs(at).unwrap(),
++            push_name: "Sam".into(),
++            ..Default::default()
++        }
++    }
++
++    fn own_info(id: &str, at: i64, reveal_key_id: &str, key: &ScheduledRevealKey) -> MessageInfo {
++        let mut info = info(id, at);
++        info.source.is_from_me = true;
++        let metadata = whatsapp_rust::ScheduledMessageMetadata::new(
++            reveal_key_id.to_owned(),
++            at as u64,
++            key.clone(),
++        );
++        let meta = whatsapp_rust::wacore::types::message::MsgMetaInfo {
++            scheduled: Some(Box::new(metadata)),
++            ..Default::default()
++        };
++        info.meta_info = Some(Box::new(meta));
++        info
++    }
++
++    fn reveal(key_id: &str, key: &ScheduledRevealKey, at: Option<u64>) -> ScheduledMessageRevealed {
++        ScheduledMessageRevealed::builder()
++            .reveal_key_id(key_id.into())
++            .reveal_key(key.clone())
++            .maybe_chat(Some(PEER.parse().unwrap()))
++            .maybe_scheduled_at(at)
++            .build()
++    }
++
++    fn posted(key_id: &str, status: &str) -> ScheduledMessagePosted {
++        ScheduledMessagePosted::builder()
++            .reveal_key_id(key_id.into())
++            .status(status.into())
++            .build()
++    }
++
++    fn history(raw: &wa::Message, id: &str, at: i64, from_me: bool) -> super::super::ParsedChat {
++        let mut entry = wa::HistorySyncMsg::default();
++        entry.message = MessageField::some({
++            let mut item = wa::WebMessageInfo::default();
++            item.key = MessageField::some({
++                let mut key = wa::MessageKey::default();
++                key.id = Some(id.into());
++                key.remote_jid = Some(PEER.into());
++                key.from_me = Some(from_me);
++                key
++            });
++            item.message = MessageField::some(raw.clone());
++            item.message_timestamp = Some(at as u64);
++            item
++        });
++        let mut conversation = wa::Conversation::default();
++        conversation.id = PEER.to_owned();
++        conversation.messages = vec![entry];
++        super::super::parse_conversation(conversation)
++    }
++
++    /// An envelope waiting for its reveal is not a message: no row, no unread
++    /// count, no chat moved, no notification.
++    #[test]
++    fn a_pending_scheduled_message_is_invisible_live() {
++        let (mut worker, events, _, _) = worker();
++        let (raw, _key) = envelope("see you at nine", "key-live");
++        worker.ingest(&Arc::new(raw.clone()), &info("scheduled-live", AT));
++
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert!(worker.archive.chat(PEER).unwrap().is_none());
++        assert!(
++            events.try_iter().next().is_none(),
++            "nothing reaches the window"
++        );
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-live")
++                .unwrap()
++                .is_some(),
++            "the envelope waits in the archive"
++        );
++    }
++
++    /// The same envelope in a history chunk is no message either.
++    #[test]
++    fn a_pending_scheduled_message_is_invisible_from_history() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, _key) = envelope("later", "key-history");
++        let parsed = history(&raw, "scheduled-history", AT, false);
++        assert!(parsed.messages.is_empty(), "history files no row for it");
++        assert_eq!(parsed.diagnostics.scheduled, 1);
++        worker.file_history(
++            super::super::ParsedHistory {
++                chats: vec![parsed],
++                push_names: Vec::new(),
++                lids: Vec::new(),
++                stickers: Vec::new(),
++            },
++            true,
++        );
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-history")
++                .unwrap()
++                .is_some()
++        );
++    }
++
++    /// The reveal files the real message once, under the envelope's id and
++    /// sender, dated when it was posted, and counts it unread.
++    #[test]
++    fn a_reveal_files_the_real_message_once() {
++        let (mut worker, events, _, _) = worker();
++        let (raw, key) = envelope("see you at nine", "key-reveal");
++        worker.ingest(&Arc::new(raw), &info("scheduled-reveal", AT));
++        events.try_iter().for_each(drop);
++
++        worker.envelopes_revealed(&reveal("key-reveal", &key, Some(AT as u64 + 60)));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].id, "scheduled-reveal");
++        assert_eq!(rows[0].content, Content::text("see you at nine"));
++        assert_eq!(rows[0].sender, PEER);
++        assert!(!rows[0].from_me);
++        assert_eq!(rows[0].timestamp, AT + 60, "dated when it was posted");
++        assert_eq!(rows[0].sender_name.as_deref(), Some("Sam"));
++        assert_eq!(worker.archive.chat(PEER).unwrap().unwrap().unread, 1);
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-reveal")
++                .unwrap()
++                .is_none(),
++            "the envelope is gone once filed"
++        );
++        assert!(
++            worker
++                .archive
++                .scheduled_key("key-reveal")
++                .unwrap()
++                .is_none(),
++            "the key does not outlive its use"
++        );
++        let notified: Vec<_> = events
++            .try_iter()
++            .filter_map(|event| match event {
++                Event::Incoming { notify, .. } => Some(notify),
++                _ => None,
++            })
++            .collect();
++        assert_eq!(notified, [true], "it notifies as a new message");
++
++        // A repeated notification adds nothing.
++        worker.envelopes_revealed(&reveal("key-reveal", &key, Some(AT as u64 + 60)));
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++        assert_eq!(worker.archive.chat(PEER).unwrap().unwrap().unread, 1);
++    }
++
++    /// A reveal that arrives before its envelope keeps the key until the
++    /// envelope follows, then files it.
++    #[test]
++    fn a_reveal_before_its_envelope_waits_for_it() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("catch-up", "key-first");
++        worker.envelopes_revealed(&reveal("key-first", &key, Some(AT as u64 + 60)));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert!(
++            worker.archive.scheduled_key("key-first").unwrap().is_some(),
++            "the key waits for its envelope"
++        );
++
++        worker.ingest(&Arc::new(raw), &info("scheduled-first", AT));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("catch-up"));
++        assert_eq!(rows[0].timestamp, AT + 60);
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-first")
++                .unwrap()
++                .is_none()
++        );
++    }
++
++    /// An envelope delivered again after its reveal adds neither a second
++    /// message nor an unsupported row.
++    #[test]
++    fn a_redelivered_envelope_after_its_reveal_adds_nothing() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("once", "key-again");
++        worker.ingest(&Arc::new(raw.clone()), &info("scheduled-again", AT));
++        worker.envelopes_revealed(&reveal("key-again", &key, Some(AT as u64)));
++
++        worker.ingest(&Arc::new(raw), &info("scheduled-again", AT));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert!(matches!(rows[0].content, Content::Text { .. }));
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-again")
++                .unwrap()
++                .is_none(),
++            "no hidden row is left behind"
++        );
++    }
++
++    /// A key that does not open its envelope shows nothing and keeps it.
++    #[test]
++    fn a_wrong_key_leaves_the_envelope_pending() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("not for you", "key-wrong");
++        worker.ingest(&Arc::new(raw), &info("scheduled-wrong", AT));
++        let wrong = ScheduledRevealKey::from_bytes([9; 32]);
++
++        worker.envelopes_revealed(&reveal("key-wrong", &wrong, Some(AT as u64)));
++
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-wrong")
++                .unwrap()
++                .is_some(),
++            "the envelope stays for a key that opens it"
++        );
++
++        // The right key still opens it afterwards.
++        worker.envelopes_revealed(&reveal("key-wrong", &key, Some(AT as u64)));
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("not for you"));
++    }
++
++    /// A post reported before the reveal does not make its key too late.
++    #[test]
++    fn a_reveal_after_the_post_still_opens_the_message() {
++        for envelope_first in [true, false] {
++            let (mut worker, _events, _, _) = worker();
++            let (raw, key) = envelope("posted first", "key-late");
++            let raw = Arc::new(raw);
++            if envelope_first {
++                worker.ingest(&raw, &info("scheduled-late", AT));
++            }
++            worker.envelopes_posted(&posted("key-late", "SUCCESS"));
++            assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++            worker.envelopes_revealed(&reveal("key-late", &key, Some(AT as u64)));
++            worker.ingest(&raw, &info("scheduled-late", AT));
++            assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++            assert!(worker.archive.scheduled_key("key-late").unwrap().is_none());
++        }
++    }
++
++    /// Someone else's message takes the time it was scheduled for when the
++    /// reveal names none.
++    #[test]
++    fn a_reveal_without_a_time_uses_the_scheduled_one() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("on time", "key-time");
++        let mut info = own_info("scheduled-time", AT + 600, "key-time", &key);
++        info.source.is_from_me = false;
++        info.timestamp = whatsapp_rust::wacore::time::from_secs(AT).unwrap();
++        if let Some(schedule) = info
++            .meta_info
++            .as_mut()
++            .and_then(|meta| meta.scheduled.as_mut())
++        {
++            schedule.reveal_key = None;
++        }
++        worker.ingest(&Arc::new(raw), &info);
++        worker.envelopes_revealed(&reveal("key-time", &key, None));
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].timestamp, AT + 600);
++    }
++
++    /// Nobody but its sender cancels a scheduled message.
++    #[test]
++    fn only_the_sender_cancels_a_schedule() {
++        const GROUP: &str = "120363000000000001@g.us";
++        let (mut worker, _events, _, _) = worker();
++        let in_group = |id: &str, sender: &str| {
++            let mut info = info(id, AT);
++            info.source.chat = GROUP.parse().unwrap();
++            info.source.sender = sender.parse().unwrap();
++            info.source.is_group = true;
++            info
++        };
++        let mut protocol = wa::message::ProtocolMessage::default();
++        protocol.key = MessageField::some({
++            let mut target = wa::MessageKey::default();
++            target.id = Some("scheduled-group".into());
++            target
++        });
++        protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
++        let mut cancel = wa::Message::default();
++        cancel.protocol_message = MessageField::some(protocol);
++        let cancel = Arc::new(cancel);
++        let waiting = |worker: &Worker| {
++            worker
++                .archive
++                .scheduled_envelope(GROUP, "scheduled-group")
++                .unwrap()
++                .is_some()
++        };
++
++        let (raw, _key) = envelope("group plan", "key-group");
++        worker.ingest(&Arc::new(raw), &in_group("scheduled-group", PEER));
++        worker.ingest(
++            &cancel,
++            &in_group("cancel-1", "4917000000000@s.whatsapp.net"),
++        );
++        assert!(waiting(&worker), "another member cancels nothing");
++        worker.ingest(&cancel, &in_group("cancel-2", PEER));
++        assert!(!waiting(&worker));
++    }
++
++    /// Only a scheduled envelope is hidden; an unknown conditional reveal
++    /// still says it is unsupported.
++    #[test]
++    fn another_conditional_reveal_is_still_unsupported() {
++        let mut message = wa::Message::default();
++        message.conditional_reveal_message = MessageField::some({
++            let mut reveal = wa::message::ConditionalRevealMessage::default();
++            reveal.reveal_key_id = Some("another-kind".into());
++            reveal
++        });
++        assert!(matches!(
++            super::super::classify(&message),
++            Some(Content::Unsupported { .. })
++        ));
++        let (scheduled, _) = envelope("later", "key-kind");
++        assert!(super::super::classify(&scheduled).is_none());
++    }
++
++    /// A schedule cancelled before its reveal is dropped, and nothing appears.
++    #[test]
++    fn a_cancelled_schedule_never_appears() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("cancelled", "key-cancelled");
++        worker.ingest(&Arc::new(raw), &info("scheduled-cancelled", AT));
++
++        let mut protocol = wa::message::ProtocolMessage::default();
++        protocol.key = MessageField::some({
++            let mut target = wa::MessageKey::default();
++            target.id = Some("scheduled-cancelled".into());
++            target
++        });
++        protocol.r#type = Some(wa::message::protocol_message::Type::REVOKE);
++        let mut revoke = wa::Message::default();
++        revoke.protocol_message = MessageField::some(protocol);
++        worker.ingest(&Arc::new(revoke), &info("revoke", AT + 10));
++
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-cancelled")
++                .unwrap()
++                .is_none()
++        );
++        worker.envelopes_revealed(&reveal("key-cancelled", &key, Some(AT as u64 + 60)));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++    }
++
++    /// Our own scheduled message stays hidden until the phone reports it
++    /// posted, then appears as outgoing under the key it carried.
++    #[test]
++    fn our_own_scheduled_message_appears_once_posted() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("from my phone", "key-own");
++        worker.ingest(
++            &Arc::new(raw),
++            &own_info("scheduled-own", AT, "key-own", &key),
++        );
++        assert!(
++            worker.archive.messages(PEER, None, 50).unwrap().is_empty(),
++            "a scheduled message is not sent yet"
++        );
++        assert!(worker.archive.scheduled_key("key-own").unwrap().is_some());
++
++        worker.envelopes_posted(&posted("key-own", "SUCCESS"));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("from my phone"));
++        assert!(rows[0].from_me);
++        assert_eq!(rows[0].timestamp, AT);
++        assert_eq!(worker.archive.chat(PEER).unwrap().unwrap().unread, 0);
++    }
++
++    /// A post that failed is not a sent message.
++    #[test]
++    fn our_own_scheduled_message_never_appears_when_the_post_failed() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("did not go out", "key-failed");
++        worker.ingest(
++            &Arc::new(raw),
++            &own_info("scheduled-failed", AT, "key-failed", &key),
++        );
++
++        worker.envelopes_posted(&posted("key-failed", "UNRECOGNIZED"));
++
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-failed")
++                .unwrap()
++                .is_some()
++        );
++    }
++
++    /// One chat's reveal leaves another chat's waiting envelope alone, and two
++    /// accounts keep their own.
++    #[test]
++    fn a_reveal_reaches_only_its_own_chat_and_account() {
++        const OTHER: &str = "4917000000000@s.whatsapp.net";
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("mine", "key-mixed");
++        worker.ingest(&Arc::new(raw), &info("scheduled-mixed", AT));
++        let mut other = info("other-mixed", AT);
++        other.source.chat = OTHER.parse().unwrap();
++        other.source.sender = OTHER.parse().unwrap();
++        let (other_raw, _other_key) = envelope("theirs", "key-other");
++        worker.ingest(&Arc::new(other_raw), &other);
++
++        worker.envelopes_revealed(&reveal("key-mixed", &key, Some(AT as u64)));
++
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++        assert!(
++            worker.archive.messages(OTHER, None, 50).unwrap().is_empty(),
++            "the other chat still shows nothing"
++        );
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(OTHER, "other-mixed")
++                .unwrap()
++                .is_some()
++        );
++
++        // Another account's archive never sees this one's rows.
++        let (other_worker, _, _, _) = super::super::receipt_tests::worker();
++        assert!(
++            other_worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-mixed")
++                .unwrap()
++                .is_none()
++        );
++    }
++
++    /// An unsupported row an older build left for an envelope is replaced by
++    /// the real message once its reveal arrives (#1614).
++    #[test]
++    fn a_reveal_replaces_the_unsupported_row_an_older_build_left() {
++        use crate::model::{Delivery, Message};
++        use whatsapp_rust::waproto::protobuf::Message as _;
++
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("the real body", "key-old");
++        let row = Message {
++            id: "unsupported-old".into(),
++            chat: PEER.into(),
++            sender: PEER.into(),
++            sender_name: Some("Sam".into()),
++            from_me: false,
++            timestamp: AT,
++            history_order: None,
++            content: Content::Unsupported {
++                what: "message".into(),
++            },
++            status: Delivery::None,
++            delivered_at: None,
++            read_at: None,
++            quoted: None,
++            reactions: Vec::new(),
++            edited: false,
++            mentions: Vec::new(),
++            forwarded: false,
++            thumbnail: None,
++        };
++        worker.store_message(row, Some(raw.encode_to_vec()), None);
++
++        worker.envelopes_revealed(&reveal("key-old", &key, Some(AT as u64 + 60)));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].id, "unsupported-old");
++        assert_eq!(rows[0].content, Content::text("the real body"));
++    }
++
++    /// Deleting a chat takes the envelopes it waited on, and a privacy id
++    /// mapping moves them to the phone-number chat.
++    #[test]
++    fn chat_deletion_and_privacy_mapping_settle_the_pending_rows() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, _key) = envelope("gone with the chat", "key-deleted");
++        worker.ingest(&Arc::new(raw), &info("scheduled-deleted", AT));
++        worker.archive.delete_chat(PEER).unwrap();
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "scheduled-deleted")
++                .unwrap()
++                .is_none()
++        );
++
++        let lid = "9@lid";
++        let phone = "1@s.whatsapp.net";
++        worker.archive.ensure_chat(lid, "Ada").unwrap();
++        let (raw, key) = envelope("moved", "key-moved");
++        let mut pending = info("scheduled-moved", AT);
++        pending.source.chat = lid.parse().unwrap();
++        pending.source.sender = lid.parse().unwrap();
++        worker.ingest(&Arc::new(raw), &pending);
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(lid, "scheduled-moved")
++                .unwrap()
++                .is_some()
++        );
++
++        worker.archive.put_lid("9", "1").unwrap();
++
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(lid, "scheduled-moved")
++                .unwrap()
++                .is_none(),
++            "nothing is left under the privacy id"
++        );
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(phone, "scheduled-moved")
++                .unwrap()
++                .is_some(),
++            "the envelope moved with the chat"
++        );
++        let revealed = ScheduledMessageRevealed::builder()
++            .reveal_key_id("key-moved".into())
++            .reveal_key(key)
++            .maybe_chat(Some(phone.parse().unwrap()))
++            .maybe_scheduled_at(Some(AT as u64))
++            .build();
++        worker.envelopes_revealed(&revealed);
++        let rows = worker.archive.messages(phone, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("moved"));
++    }
++
++    // --- what this fork changed -------------------------------------------
++
++    use wa::message::protocol_message::Type::{MESSAGE_UNSCHEDULE, REVOKE};
++
++    /// The account of `receipt_tests::worker`.
++    const ME: &str = "15550001111@s.whatsapp.net";
++    const GROUP: &str = "120363000000000002@g.us";
++    const ADMIN: &str = "4917000000001@s.whatsapp.net";
++    const MEMBER: &str = "4917000000002@s.whatsapp.net";
++
++    /// An envelope holding `inner`, sealed with a key given, as two messages
++    /// scheduled under one key id are.
++    fn seal_with(
++        inner: &wa::Message,
++        reveal_key_id: &str,
++        key: &ScheduledRevealKey,
++    ) -> wa::Message {
++        use whatsapp_rust::wacore::libsignal::crypto::{
++            RustCryptoProvider, SymmetricCryptoProvider,
++        };
++        let iv = [7; 12];
++        let mut payload = Vec::new();
++        RustCryptoProvider
++            .aes_256_gcm_encrypt(
++                key.as_bytes(),
++                &iv,
++                &[],
++                &inner.encode_to_vec(),
++                &mut payload,
++            )
++            .expect("sealed");
++        let mut message = wa::Message::default();
++        message.conditional_reveal_message = MessageField::some({
++            use wa::message::conditional_reveal_message::ConditionalRevealMessageType;
++            let mut reveal = wa::message::ConditionalRevealMessage::default();
++            reveal.conditional_reveal_message_type =
++                Some(ConditionalRevealMessageType::SCHEDULED_MESSAGE);
++            reveal.reveal_key_id = Some(reveal_key_id.into());
++            reveal.enc_iv = Some(iv.to_vec());
++            reveal.enc_payload = Some(payload);
++            reveal
++        });
++        message
++    }
++
++    fn text(body: &str) -> wa::Message {
++        let mut message = wa::Message::default();
++        message.conversation = Some(body.to_owned());
++        message
++    }
++
++    /// A deletion for everyone, or a cancelled schedule, of `target`.
++    fn withdrawal(target: &str, kind: wa::message::protocol_message::Type) -> Arc<wa::Message> {
++        let mut protocol = wa::message::ProtocolMessage::default();
++        protocol.key = MessageField::some({
++            let mut key = wa::MessageKey::default();
++            key.id = Some(target.into());
++            key
++        });
++        protocol.r#type = Some(kind);
++        let mut message = wa::Message::default();
++        message.protocol_message = MessageField::some(protocol);
++        Arc::new(message)
++    }
++
++    fn in_group(id: &str, sender: &str) -> MessageInfo {
++        let mut info = info(id, AT);
++        info.source.chat = GROUP.parse().unwrap();
++        info.source.sender = sender.parse().unwrap();
++        info.source.is_group = true;
++        info
++    }
++
++    /// The stanza of someone else's scheduled message, which says when it is
++    /// due and carries no key.
++    fn due_info(id: &str, sent: i64, due: i64, reveal_key_id: &str) -> MessageInfo {
++        let mut info = own_info(
++            id,
++            due,
++            reveal_key_id,
++            &ScheduledRevealKey::from_bytes([0; 32]),
++        );
++        info.source.is_from_me = false;
++        info.timestamp = whatsapp_rust::wacore::time::from_secs(sent).unwrap();
++        if let Some(schedule) = info
++            .meta_info
++            .as_mut()
++            .and_then(|meta| meta.scheduled.as_mut())
++        {
++            schedule.reveal_key = None;
++        }
++        info
++    }
++
++    fn unread(worker: &Worker, chat: &str) -> u32 {
++        worker
++            .archive
++            .chat(chat)
++            .unwrap()
++            .map_or(0, |chat| chat.unread)
++    }
++
++    /// This device fails to read a scheduled message. Its sender marks every
++    /// envelope as not worth a placeholder (`should_hide_decrypt_fail`).
++    fn unreadable(worker: &mut Worker, info: &MessageInfo) {
++        worker.ingest_undecryptable(
++            info,
++            wa_events::UnavailableType::Unknown,
++            wa_events::DecryptFailMode::Hide,
++        );
++    }
++
++    /// The notifications asked for since the last look.
++    fn notified(events: &std::sync::mpsc::Receiver<Event>) -> usize {
++        events
++            .try_iter()
++            .filter(|event| matches!(event, Event::Incoming { notify: true, .. }))
++            .count()
++    }
++
++    #[test]
++    fn a_message_whose_key_came_first_notifies_once_at_its_time() {
++        let (mut worker, events, _, _) = worker();
++        let (raw, key) = envelope("caught up", "key-early");
++        let raw = Arc::new(raw);
++        worker.envelopes_revealed(&reveal("key-early", &key, Some(AT as u64 + 60)));
++        worker.envelopes_revealed(&reveal("key-early", &key, Some(AT as u64 + 60)));
++        worker.ingest(&raw, &info("early", AT));
++        worker.ingest(&raw, &info("early", AT));
++        worker.envelopes_revealed(&reveal("key-early", &key, Some(AT as u64 + 60)));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].timestamp, AT + 60);
++        assert_eq!(unread(&worker, PEER), 1);
++        assert_eq!(notified(&events), 1);
++        assert!(worker.archive.scheduled_key("key-early").unwrap().is_none());
++    }
++
++    #[test]
++    fn one_key_opens_every_message_scheduled_under_it() {
++        let (mut worker, _events, _, _) = worker();
++        let key = ScheduledRevealKey::from_bytes([5; 32]);
++        for id in ["first", "second"] {
++            let raw = seal_with(&text(id), "key-shared", &key);
++            worker.ingest(&Arc::new(raw), &info(id, AT));
++        }
++        // One of another key under the same id stays, and costs the others
++        // nothing.
++        let other = ScheduledRevealKey::from_bytes([6; 32]);
++        let raw = seal_with(&text("other"), "key-shared", &other);
++        worker.ingest(&Arc::new(raw), &info("other", AT));
++        worker.envelopes_revealed(&reveal("key-shared", &key, Some(AT as u64)));
++
++        let bodies = |worker: &Worker| -> Vec<String> {
++            let mut bodies: Vec<_> = worker
++                .archive
++                .messages(PEER, None, 50)
++                .unwrap()
++                .iter()
++                .map(|row| row.content.summary())
++                .collect();
++            bodies.sort();
++            bodies
++        };
++        assert_eq!(bodies(&worker), ["first", "second"]);
++        assert!(
++            worker
++                .archive
++                .scheduled_key("key-shared")
++                .unwrap()
++                .is_none()
++        );
++
++        worker.envelopes_revealed(&reveal("key-shared", &other, Some(AT as u64)));
++        assert_eq!(bodies(&worker), ["first", "other", "second"]);
++        assert!(
++            worker
++                .archive
++                .scheduled_key("key-shared")
++                .unwrap()
++                .is_none()
++        );
++
++        // A later one still says it was sent, though its key is forgotten.
++        let raw = seal_with(&text("late"), "key-shared", &key);
++        worker.ingest(&Arc::new(raw), &due_info("late", AT, AT + 5, "key-shared"));
++        let late = worker.archive.message(PEER, "late").unwrap().unwrap();
++        assert!(matches!(late.content, Content::Unsupported { .. }));
++        assert_eq!(late.timestamp, AT + 5);
++        worker.envelopes_revealed(&reveal("key-shared", &key, Some(AT as u64 + 5)));
++        assert_eq!(bodies(&worker), ["first", "late", "other", "second"]);
++        assert_eq!(unread(&worker, PEER), 4, "each counts once");
++    }
++
++    /// The phone's history holds one of ours open while it waits, beside the
++    /// schedule that says so.
++    #[test]
++    fn our_own_pending_message_in_history_waits_for_its_post() {
++        let (mut worker, _events, _, _) = worker();
++        let mut parsed = history_of(|item| {
++            item.message = MessageField::some(text("not sent yet"));
++            item.scheduled_message_metadata = MessageField::some({
++                let mut metadata = wa::ScheduledMessageMetadata::default();
++                metadata.reveal_key_id = Some("key-phone".into());
++                metadata.reveal_key = Some(vec![9; 32]);
++                metadata.scheduled_time = Some(AT as u64 + 600);
++                metadata
++            });
++        });
++        assert!(parsed.messages.is_empty(), "nothing was sent yet");
++        assert!(parsed.last_activity < AT, "nor does it date the chat");
++        parsed.unread = Some(0);
++        worker.file_history(
++            super::super::ParsedHistory {
++                chats: vec![parsed],
++                push_names: Vec::new(),
++                lids: Vec::new(),
++                stickers: Vec::new(),
++            },
++            true,
++        );
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++
++        worker.envelopes_posted(&posted("key-phone", "SUCCESS"));
++
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("not sent yet"));
++        assert!(rows[0].from_me);
++        assert_eq!(rows[0].timestamp, AT + 600);
++        assert!(worker.archive.scheduled_key("key-phone").unwrap().is_none());
++    }
++
++    /// The same entry once it was sent has no schedule, and files as ever.
++    #[test]
++    fn a_posted_message_in_history_is_an_ordinary_one() {
++        let parsed = history_of(|item| {
++            item.message = MessageField::some(text("sent"));
++        });
++        assert_eq!(parsed.messages.len(), 1);
++        assert!(parsed.scheduled.is_empty());
++    }
++
++    fn history_of(fill: impl FnOnce(&mut wa::WebMessageInfo)) -> super::super::ParsedChat {
++        let mut item = wa::WebMessageInfo::default();
++        item.key = MessageField::some({
++            let mut key = wa::MessageKey::default();
++            key.id = Some("from-history".into());
++            key.remote_jid = Some(PEER.into());
++            key.from_me = Some(true);
++            key
++        });
++        item.message_timestamp = Some(AT as u64);
++        fill(&mut item);
++        let mut entry = wa::HistorySyncMsg::default();
++        entry.message = MessageField::some(item);
++        let mut conversation = wa::Conversation::default();
++        conversation.id = PEER.to_owned();
++        conversation.messages = vec![entry];
++        super::super::parse_conversation(conversation)
++    }
++
++    /// The phone's history can bring the posted message before its key comes.
++    #[test]
++    fn a_message_history_already_filed_is_not_filed_again() {
++        let (mut worker, events, _, _) = worker();
++        let (raw, key) = envelope("both ways", "key-twice");
++        worker.ingest(&Arc::new(raw), &info("twice", AT));
++        let parsed = history(&text("both ways"), "twice", AT + 60, false);
++        worker.file_history(
++            super::super::ParsedHistory {
++                chats: vec![parsed],
++                push_names: Vec::new(),
++                lids: Vec::new(),
++                stickers: Vec::new(),
++            },
++            false,
++        );
++        worker.envelopes_revealed(&reveal("key-twice", &key, Some(AT as u64 + 60)));
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++        assert_eq!(notified(&events), 0);
++        assert!(
++            worker
++                .archive
++                .scheduled_envelope(PEER, "twice")
++                .unwrap()
++                .is_none()
++        );
++        assert!(worker.archive.scheduled_key("key-twice").unwrap().is_none());
++    }
++
++    /// One of ours was written when it was scheduled: its post says nothing
++    /// about what came since, which stays unread.
++    #[test]
++    fn posting_our_own_does_not_read_the_chat() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("happy birthday", "key-birthday");
++        worker.ingest(
++            &Arc::new(raw),
++            &own_info("birthday", AT + 600, "key-birthday", &key),
++        );
++        worker.ingest(
++            &Arc::new(text("are you there?")),
++            &info("question", AT + 60),
++        );
++        assert_eq!(unread(&worker, PEER), 1);
++
++        worker.envelopes_posted(&posted("key-birthday", "SUCCESS"));
++
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 2);
++        assert_eq!(unread(&worker, PEER), 1);
++        // One sent from the phone now still does.
++        let mut reply = info("reply", AT + 700);
++        reply.source.is_from_me = true;
++        worker.ingest(&Arc::new(text("yes")), &reply);
++        assert_eq!(unread(&worker, PEER), 0);
++    }
++
++    /// Its ticks come with the receipts its envelope had, however long ago.
++    #[test]
++    fn our_own_keeps_the_receipts_its_envelope_had() {
++        use crate::model::Delivery;
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("weeks later", "key-weeks");
++        worker.ingest(&Arc::new(raw), &own_info("weeks", AT, "key-weeks", &key));
++        for id in ["weeks", "unknown"] {
++            worker
++                .archive
++                .file_receipts(PEER, id, &[(PEER.to_owned(), Delivery::Delivered, AT)])
++                .unwrap();
++        }
++        worker.archive.prune_waiting_receipts().unwrap();
++        let kept = |id: &str| worker.archive.receipts(PEER, id).unwrap().len();
++        assert_eq!((kept("weeks"), kept("unknown")), (1, 0));
++        worker.envelopes_posted(&posted("key-weeks", "SUCCESS"));
++        let row = worker.archive.message(PEER, "weeks").unwrap().unwrap();
++        assert_eq!(row.status, Delivery::Delivered);
++    }
++
++    #[test]
++    fn a_group_admin_deletes_a_scheduled_message_and_a_member_does_not() {
++        for by_roster in [true, false] {
++            let (mut worker, _events, _, _) = worker();
++            worker.archive.ensure_chat(GROUP, "Plans").unwrap();
++            if by_roster {
++                let settings = crate::model::GroupSettings {
++                    admins: vec![ADMIN.into()],
++                    ..Default::default()
++                };
++                worker.archive.set_group_settings(GROUP, &settings).unwrap();
++            }
++            let (raw, key) = envelope("group plan", "key-admin");
++            worker.ingest(&Arc::new(raw), &in_group("plan", PEER));
++            let waiting = |worker: &Worker| {
++                worker
++                    .archive
++                    .scheduled_envelope(GROUP, "plan")
++                    .unwrap()
++                    .is_some()
++            };
++            worker.ingest(&withdrawal("plan", REVOKE), &in_group("no-1", MEMBER));
++            assert!(waiting(&worker), "a member deletes only their own");
++            let mut admin = in_group("no-2", ADMIN);
++            if !by_roster {
++                admin.edit = EditAttribute::AdminRevoke;
++            }
++            worker.ingest(&withdrawal("plan", MESSAGE_UNSCHEDULE), &admin);
++            assert!(waiting(&worker), "an admin cancels nobody's schedule");
++            worker.ingest(&withdrawal("plan", REVOKE), &admin);
++            assert!(!waiting(&worker));
++            worker.envelopes_revealed(&reveal("key-admin", &key, Some(AT as u64)));
++            assert!(worker.archive.messages(GROUP, None, 50).unwrap().is_empty());
++        }
++    }
++
++    /// Neither its key nor another copy of it brings back what was withdrawn,
++    /// though this build keeps what others delete.
++    #[test]
++    fn a_withdrawn_message_never_comes_back() {
++        for kind in [REVOKE, MESSAGE_UNSCHEDULE] {
++            let (mut worker, events, _, _) = worker();
++            let (raw, key) = envelope("on second thought", "key-gone");
++            let raw = Arc::new(raw);
++            worker.ingest(&raw, &info("gone", AT));
++            worker.ingest(&withdrawal("gone", kind), &info("withdraw", AT + 5));
++            assert!(worker.archive.scheduled_key("key-gone").unwrap().is_none());
++            worker.envelopes_revealed(&reveal("key-gone", &key, Some(AT as u64 + 60)));
++            worker.ingest(&raw, &info("gone", AT));
++            worker.envelopes_revealed(&reveal("key-gone", &key, Some(AT as u64 + 60)));
++            assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++            assert!(worker.archive.chat(PEER).unwrap().is_none());
++            assert!(events.try_iter().next().is_none());
++        }
++    }
++
++    /// Another message scheduled under the same key id still comes, whoever
++    /// wrote it, and only the one withdrawn does not.
++    #[test]
++    fn a_withdrawal_leaves_the_others_of_its_key_alone() {
++        let key = ScheduledRevealKey::from_bytes([5; 32]);
++        let bodies = |worker: &Worker, chat: &str| -> Vec<String> {
++            let rows = worker.archive.messages(chat, None, 50).unwrap();
++            rows.iter().map(|row| row.content.summary()).collect()
++        };
++        let sealed = |body: &str| Arc::new(seal_with(&text(body), "key-x", &key));
++        let shared = reveal("key-x", &key, Some(AT as u64 + 60));
++
++        // One withdrawn and delivered again, beside one that is not.
++        let (mut worker, _events, _, _) = worker();
++        worker.ingest(&sealed("a"), &info("a", AT));
++        worker.ingest(&sealed("b"), &info("b", AT));
++        worker.ingest(&withdrawal("a", REVOKE), &info("withdraw", AT + 5));
++        worker.ingest(&sealed("a"), &info("a", AT));
++        worker.envelopes_revealed(&shared);
++        assert_eq!(bodies(&worker, PEER), ["b"]);
++
++        // The other one is delivered only after the reveal.
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        worker.ingest(&sealed("a"), &info("a", AT));
++        worker.ingest(&withdrawal("a", REVOKE), &info("withdraw", AT + 5));
++        worker.envelopes_revealed(&shared);
++        worker.ingest(&sealed("b"), &info("b", AT));
++        assert_eq!(bodies(&worker, PEER), ["b"]);
++
++        // Someone who saw the key id in the group used it for one of theirs.
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        let theirs = ScheduledRevealKey::from_bytes([6; 32]);
++        let decoy = seal_with(&text("decoy"), "key-x", &theirs);
++        worker.ingest(&Arc::new(decoy), &info("decoy", AT));
++        worker.ingest(&withdrawal("decoy", REVOKE), &info("withdraw", AT + 5));
++        worker.ingest(&sealed("the real one"), &in_group("real", MEMBER));
++        assert!(bodies(&worker, GROUP).is_empty(), "nor does it come early");
++        worker.envelopes_revealed(&shared);
++        assert_eq!(bodies(&worker, GROUP), ["the real one"]);
++    }
++
++    /// A schedule cancelled as it went out deletes the message, by its sender
++    /// only. What others delete stays here, marked.
++    #[test]
++    fn a_schedule_cancelled_too_late_is_a_deletion() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("too late", "key-race");
++        worker.ingest(&Arc::new(raw), &in_group("race", PEER));
++        worker.envelopes_revealed(&reveal("key-race", &key, Some(AT as u64)));
++        let (raw, key) = envelope("mine too late", "key-race-own");
++        let mut own = own_info("race-own", AT, "key-race-own", &key);
++        own.source = in_group("race-own", ME).source;
++        own.source.is_from_me = true;
++        worker.ingest(&Arc::new(raw), &own);
++        worker.envelopes_posted(&posted("key-race-own", "SUCCESS"));
++
++        for id in ["race", "race-own"] {
++            let cancel = withdrawal(id, MESSAGE_UNSCHEDULE);
++            worker.ingest(&cancel, &in_group("cancel-1", MEMBER));
++        }
++        assert!(!crate::kept_revokes::contains(GROUP, "race"));
++        let content =
++            |worker: &Worker, id: &str| worker.archive.message(GROUP, id).unwrap().unwrap().content;
++        assert_eq!(content(&worker, "race-own"), Content::text("mine too late"));
++
++        worker.ingest(
++            &withdrawal("race", MESSAGE_UNSCHEDULE),
++            &in_group("cancel-2", PEER),
++        );
++        assert!(crate::kept_revokes::contains(GROUP, "race"));
++        assert_eq!(content(&worker, "race"), Content::text("too late"));
++        let mut mine = in_group("cancel-3", ME);
++        mine.source.is_from_me = true;
++        worker.ingest(&withdrawal("race-own", MESSAGE_UNSCHEDULE), &mine);
++        assert_eq!(content(&worker, "race-own"), Content::Revoked);
++    }
++
++    /// WhatsApp checks who may delete what, but not inside an envelope.
++    #[test]
++    fn an_envelope_smuggles_nothing_but_a_message() {
++        let (mut worker, _events, _, _) = worker();
++        let mut mine = in_group("mine", ME);
++        mine.source.is_from_me = true;
++        worker.ingest(&Arc::new(text("stays")), &mine);
++        let key = ScheduledRevealKey::from_bytes([5; 32]);
++        let raw = seal_with(&withdrawal("mine", REVOKE), "key-order", &key);
++        worker.ingest(&Arc::new(raw), &in_group("order", MEMBER));
++        worker.envelopes_revealed(&reveal("key-order", &key, Some(AT as u64)));
++        let rows = worker.archive.messages(GROUP, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("stays"));
++        assert!(worker.archive.scheduled_key("key-order").unwrap().is_none());
++    }
++
++    /// An envelope this device could not decrypt leaves no "Waiting for this
++    /// message" before its time, and fills one in when it is sent again.
++    #[test]
++    fn an_unreadable_envelope_shows_only_once_it_is_posted() {
++        let (mut worker, events, _, _) = worker();
++        let lost = due_info("lost", AT, AT + 600, "key-lost");
++        unreadable(&mut worker, &lost);
++        assert!(worker.archive.chat(PEER).unwrap().is_none());
++        assert!(events.try_iter().next().is_none());
++
++        let (raw, key) = envelope("readable after all", "key-lost");
++        worker.envelopes_revealed(&reveal("key-lost", &key, Some(AT as u64 + 600)));
++        let row = worker.archive.message(PEER, "lost").unwrap().unwrap();
++        assert!(matches!(row.content, Content::Unsupported { .. }));
++        assert_eq!(row.timestamp, AT + 600);
++        assert_eq!((unread(&worker, PEER), notified(&events)), (1, 1));
++
++        worker.ingest(&Arc::new(raw), &lost);
++        unreadable(&mut worker, &lost);
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].content, Content::text("readable after all"));
++        assert_eq!(rows[0].timestamp, AT + 600);
++        assert_eq!((unread(&worker, PEER), notified(&events)), (1, 0));
++        assert!(worker.archive.scheduled_key("key-lost").unwrap().is_none());
++    }
++
++    /// One of ours in the group, scheduled at `AT` for ten minutes later.
++    fn own_in_group(id: &str, reveal_key_id: &str) -> MessageInfo {
++        let (_, key) = envelope("unused", reveal_key_id);
++        let mut info = own_info(id, AT + 600, reveal_key_id, &key);
++        info.timestamp = whatsapp_rust::wacore::time::from_secs(AT).unwrap();
++        info.source = in_group(id, ME).source;
++        info.source.is_from_me = true;
++        info
++    }
++
++    /// The phone answers for one this device could not read with its own copy,
++    /// which is open even while one of ours is still scheduled. The library
++    /// gives it the details of the stanza that failed, the schedule included.
++    #[test]
++    fn the_phones_open_copy_of_our_own_waits_too() {
++        // Without the failure, as when it came just before a quit, the copy
++        // still says that it is scheduled.
++        for failed in [true, false] {
++            let (mut worker, events, _, _) = worker();
++            let mut info = own_in_group("ours", "key-ours");
++            if failed {
++                unreadable(&mut worker, &info);
++            }
++            info.unavailable_request_id = Some("asked".into());
++            worker.ingest(&Arc::new(text("ours")), &info);
++            assert!(worker.archive.messages(GROUP, None, 50).unwrap().is_empty());
++            assert!(worker.archive.chat(GROUP).unwrap().is_none());
++            assert!(events.try_iter().next().is_none());
++
++            worker.envelopes_posted(&posted("key-ours", "SUCCESS"));
++            worker.ingest(&Arc::new(text("ours")), &info);
++            let rows = worker.archive.messages(GROUP, None, 50).unwrap();
++            assert_eq!(rows.len(), 1);
++            assert_eq!(rows[0].content, Content::text("ours"));
++            assert!(rows[0].from_me);
++            assert_eq!(rows[0].timestamp, AT + 600);
++            assert!(worker.archive.scheduled_key("key-ours").unwrap().is_none());
++        }
++    }
++
++    /// In a direct chat the library asks nobody for one of ours again, so at
++    /// its time the chat says that it is there.
++    #[test]
++    fn an_unreadable_one_of_ours_shows_once_it_is_posted() {
++        let (mut worker, events, _, _) = worker();
++        let key = ScheduledRevealKey::from_bytes([5; 32]);
++        unreadable(&mut worker, &own_info("mine", AT + 600, "key-mine", &key));
++        assert!(worker.archive.chat(PEER).unwrap().is_none());
++        assert!(events.try_iter().next().is_none());
++
++        worker.envelopes_posted(&posted("key-mine", "SUCCESS"));
++        let row = worker.archive.message(PEER, "mine").unwrap().unwrap();
++        assert!(matches!(row.content, Content::Unsupported { .. }));
++        assert!(row.from_me);
++        assert_eq!(row.timestamp, AT + 600);
++    }
++
++    /// The phone may have answered before the schedule was cancelled.
++    #[test]
++    fn the_phones_open_copy_of_a_withdrawn_one_never_comes() {
++        let (mut worker, _events, _, _) = worker();
++        let mut info = own_in_group("ours", "key-ours");
++        unreadable(&mut worker, &info);
++        let mut cancel = in_group("cancel", ME);
++        cancel.source.is_from_me = true;
++        worker.ingest(&withdrawal("ours", MESSAGE_UNSCHEDULE), &cancel);
++        info.unavailable_request_id = Some("asked".into());
++        worker.ingest(&Arc::new(text("ours")), &info);
++        worker.envelopes_posted(&posted("key-ours", "SUCCESS"));
++        assert!(worker.archive.messages(GROUP, None, 50).unwrap().is_empty());
++        assert!(worker.archive.scheduled_key("key-ours").unwrap().is_none());
++    }
++
++    /// A row from before this build knew the message was scheduled does not
++    /// keep the posted one from being new, unread and announced at its time.
++    #[test]
++    fn a_row_left_before_the_post_gives_way() {
++        let unsupported = |raw: &wa::Message| {
++            let mut row = crate::archive::tests::message(PEER, "left", AT, false);
++            row.content = Content::Unsupported {
++                what: "message".into(),
++            };
++            (row, raw.encode_to_vec())
++        };
++        // Replaced when the key comes.
++        let (mut worker, events, _, _) = worker();
++        let (raw, key) = envelope("the real body", "key-left");
++        let (row, bytes) = unsupported(&raw);
++        worker.store_message(row, Some(bytes), None);
++        assert_eq!((unread(&worker, PEER), notified(&events)), (1, 1));
++        worker.envelopes_revealed(&reveal("key-left", &key, Some(AT as u64 + 60)));
++        let rows = worker.archive.messages(PEER, None, 50).unwrap();
++        assert_eq!(rows.len(), 1);
++        assert_eq!(rows[0].timestamp, AT + 60);
++        assert_eq!((unread(&worker, PEER), notified(&events)), (1, 1));
++
++        // Withdrawn, it goes, and leaves no "deleted" behind.
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        let (row, bytes) = unsupported(&raw);
++        worker.store_message(row, Some(bytes), None);
++        worker.ingest(&withdrawal("left", REVOKE), &info("withdraw", AT + 5));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert_eq!(unread(&worker, PEER), 0);
++        worker.envelopes_revealed(&reveal("key-left", &key, Some(AT as u64 + 60)));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++
++        // Delivered again as an envelope, it waits like any other.
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        let (row, _) = unsupported(&raw);
++        worker.store_message(row, None, None);
++        worker.ingest(&Arc::new(raw), &info("left", AT));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        assert_eq!(unread(&worker, PEER), 0);
++        worker.envelopes_revealed(&reveal("key-left", &key, Some(AT as u64 + 60)));
++        assert_eq!(unread(&worker, PEER), 1);
++    }
++
++    /// As on WhatsApp, a chat cleared keeps what is scheduled in it, and a
++    /// chat deleted does not.
++    #[test]
++    fn clearing_a_chat_keeps_what_is_scheduled_in_it() {
++        let (mut worker, _events, _, _) = worker();
++        worker.ingest(&Arc::new(text("before")), &info("before", AT));
++        let (raw, key) = envelope("after", "key-cleared");
++        worker.ingest(&Arc::new(raw), &info("after", AT + 1));
++        worker.archive.clear_chat(PEER).unwrap();
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        worker.envelopes_revealed(&reveal("key-cleared", &key, Some(AT as u64 + 60)));
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++    }
++
++    /// The state while WhatsApp sends what it kept for this device.
++    fn catch_up(worker: &mut Worker) {
++        worker.catch_up_announced(
++            &wa_events::OfflineSyncPreview::builder()
++                .total(1)
++                .app_data_changes(0)
++                .messages(0)
++                .notifications(1)
++                .receipts(0)
++                .calls(0)
++                .statuses(0)
++                .build(),
++        );
++    }
++
++    /// Posted after a clear that reaches past the time it was due, it comes.
++    /// Posted before one while this device was offline, it is cleared too.
++    #[test]
++    fn a_clear_takes_only_what_was_posted_before_it() {
++        for offline in [false, true] {
++            let (mut worker, _events, _, _) = worker();
++            let due = crate::util::now() - 60;
++            worker.ingest(&Arc::new(text("before")), &info("before", due - 9));
++            let (raw, key) = envelope("after", "key-after");
++            worker.ingest(&Arc::new(raw), &info("after", due - 8));
++            worker
++                .archive
++                .clear_chat_through(PEER, due + 30, true)
++                .unwrap();
++            if offline {
++                catch_up(&mut worker);
++            }
++            worker.envelopes_revealed(&reveal("key-after", &key, Some(due as u64)));
++            worker.ingest(&Arc::new(text("before")), &info("before", due - 9));
++            let rows = worker.archive.messages(PEER, None, 50).unwrap();
++            let ids: Vec<_> = rows.iter().map(|row| row.id.as_str()).collect();
++            assert_eq!(ids, if offline { vec![] } else { vec!["after"] });
++        }
++    }
++
++    /// WhatsApp posts a message when it can, and it is new then, though it is
++    /// dated when it was due: what was read since does not cover it, and its
++    /// notification is not old. After time offline neither holds.
++    #[test]
++    fn a_message_posted_late_is_still_new() {
++        let now = crate::util::now();
++        for (due, offline, new) in [
++            (now - 120, false, true),
++            (now - 120, true, false),
++            (now - 24 * 60 * 60, false, false),
++        ] {
++            let (mut worker, events, _, _) = worker();
++            let (raw, key) = envelope("a little late", "key-late");
++            worker.ingest(&Arc::new(raw), &in_group("late", MEMBER));
++            let mut answer = in_group("answer", ME);
++            answer.source.is_from_me = true;
++            answer.timestamp = whatsapp_rust::wacore::time::from_secs(due + 3).unwrap();
++            worker.ingest(&Arc::new(text("anyone?")), &answer);
++            if offline {
++                catch_up(&mut worker);
++            }
++            events.try_iter().for_each(drop);
++
++            worker.envelopes_revealed(&reveal("key-late", &key, Some(due as u64)));
++
++            let row = worker.archive.message(GROUP, "late").unwrap().unwrap();
++            assert_eq!(row.timestamp, due);
++            assert_eq!(unread(&worker, GROUP), u32::from(new));
++            let mut arrived = Vec::new();
++            for event in events.try_iter() {
++                match event {
++                    Event::Incoming {
++                        message, notify, ..
++                    } => arrived.push((message.timestamp >= now, notify)),
++                    Event::Messages { messages, .. } => {
++                        assert_eq!(messages[0].timestamp, due, "the chat dates it as filed");
++                    }
++                    _ => {}
++                }
++            }
++            assert_eq!(arrived, [(new, new)]);
++        }
++    }
++
++    #[test]
++    fn a_message_that_would_not_store_is_tried_again() {
++        let (mut worker, _events, _, _) = worker();
++        let (raw, key) = envelope("disk was full", "key-full");
++        worker.ingest(&Arc::new(raw), &info("full", AT));
++        worker.archive.execute_for_tests(
++            "CREATE TRIGGER full BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'full'); END;",
++        );
++        worker.envelopes_revealed(&reveal("key-full", &key, Some(AT as u64)));
++        assert!(worker.archive.messages(PEER, None, 50).unwrap().is_empty());
++        worker.archive.execute_for_tests("DROP TRIGGER full;");
++        worker.pump_envelopes();
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++        assert!(worker.archive.scheduled_key("key-full").unwrap().is_none());
++    }
++
++    /// `arrivals` forgets an envelope once it is held, and keeps a reveal, and
++    /// the key of one of ours, over a quit before they were handled.
++    #[tokio::test]
++    async fn arrivals_keep_envelopes_and_reveals_until_they_are_handled() {
++        use super::super::arrivals::keep;
++        use crate::archive::arrivals::Arrivals;
++        let batch = |raw: &wa::Message, info: MessageInfo| {
++            wa_events::Event::Messages(
++                wa_events::MessageBatch::builder()
++                    .messages(
++                        vec![
++                            wa_events::InboundMessage::builder()
++                                .message(Arc::new(raw.clone()))
++                                .info(Arc::new(info))
++                                .build(),
++                        ]
++                        .into(),
++                    )
++                    .origin(wa_events::BatchOrigin::Live)
++                    .build(),
++            )
++        };
++        let (raw, key) = envelope("theirs", "key-theirs");
++        let (own_raw, own_key) = envelope("ours", "key-ours");
++        let theirs = batch(&raw, due_info("theirs", AT, AT + 60, "key-theirs"));
++        let ours = batch(&own_raw, own_info("ours", AT + 90, "key-ours", &own_key));
++        let revealed =
++            wa_events::Event::ScheduledMessageRevealed(Box::new(reveal("key-theirs", &key, None)));
++        let post = wa_events::Event::ScheduledMessagePosted(posted("key-ours", "SUCCESS"));
++        let failed = wa_events::Event::ScheduledMessagePosted(posted("key-ours", "FAILED"));
++
++        // Handled in this run: nothing is left for the next.
++        let (mut worker, _events, _, _) = worker();
++        worker.load_arrivals(Some(Arrivals::in_memory()));
++        let store = worker.arrivals.store().unwrap();
++        for event in [&theirs, &revealed] {
++            keep(&store, event);
++            assert_eq!(store.count(), 1);
++            worker
++                .whatsapp_event(worker.account_session, Arc::new(event.clone()))
++                .await;
++            worker.arrivals_handled(event);
++            worker.arrivals_committed(true);
++            assert_eq!(store.count(), 0);
++        }
++        assert_eq!(worker.archive.messages(PEER, None, 50).unwrap().len(), 1);
++
++        // Left by an earlier run.
++        let store = Arrivals::in_memory();
++        for event in [&theirs, &ours, &revealed, &post, &failed] {
++            keep(&store, event);
++        }
++        assert_eq!(store.count(), 4, "a failed post is not kept");
++        let (mut worker, _events, _, _) = super::super::receipt_tests::worker();
++        worker.load_arrivals(Some(store));
++        worker.file_leftover_arrivals();
++        assert_eq!(worker.arrivals.store().unwrap().count(), 0);
++        let at = |id: &str| {
++            let row = worker.archive.message(PEER, id).unwrap().unwrap();
++            (row.content.summary(), row.timestamp)
++        };
++        assert_eq!(at("theirs"), ("theirs".to_owned(), AT + 60));
++        assert_eq!(at("ours"), ("ours".to_owned(), AT + 90));
++    }
++
++    /// Nothing about an envelope or its key reaches a debug line.
++    #[test]
++    fn a_kept_schedule_hides_its_key() {
++        let key = ScheduledRevealKey::from_bytes([42; 32]);
++        let info = own_info("secret", AT, "key-secret", &key);
++        let schedule = KeptSchedule::of(&info).unwrap();
++        assert_eq!(format!("{schedule:?}"), "KeptSchedule(..)");
++        let back = schedule.metadata();
++        assert_eq!(back.reveal_key_id, "key-secret");
++        assert_eq!(back.scheduled_at, AT as u64);
++        assert_eq!(back.reveal_key.unwrap().as_bytes(), &[42; 32]);
++    }
++}

@@ -1,0 +1,319 @@
+diff --git a/src/backend.rs b/src/backend.rs
+index 1b05663..c39d9d3 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -15,6 +15,8 @@ use crate::model::{
+ };
+ use crate::paths::AccountDirs;
+ 
++/// Patched build.
++mod jpeg_clean;
+ pub(crate) mod picture_edit;
+ 
+ // Re-exported so the picker can detect pasted Signal pack links.
+diff --git a/src/backend/jpeg_clean.rs b/src/backend/jpeg_clean.rs
+new file mode 100644
+index 0000000..a8169d5
+--- /dev/null
++++ b/src/backend/jpeg_clean.rs
+@@ -0,0 +1,270 @@
++//! Patched build: takes what a camera wrote about a photo out of its JPEG
++//! before it is sent, as WhatsApp does: where and when it was taken, with
++//! which phone, comments, and the pictures some phones hide behind the photo.
++//!
++//! The picture itself is copied as it is, so nothing is compressed again.
++//! Three things that are not about the person stay, since the photo would
++//! look wrong without them: the colour profile, Adobe's note on how the
++//! colours are stored, and which way up the photo goes.
++
++/// Markers that stand alone, without a length and a body.
++fn stands_alone(marker: u8) -> bool {
++    matches!(marker, 0x01 | 0xd0..=0xd7)
++}
++
++/// A copy of a JPEG holding its picture and nothing its camera or an editor
++/// wrote about it. `None` when the file is not laid out as a JPEG should be;
++/// the caller then encodes the photo afresh.
++pub fn clean(jpeg: &[u8]) -> Option<Vec<u8>> {
++    let mut rest = jpeg.strip_prefix(&[0xff, 0xd8])?;
++    let mut head = Vec::new();
++    let mut body = Vec::with_capacity(jpeg.len());
++    let mut turned = None;
++    loop {
++        // Any number of fill bytes may come before a marker.
++        rest = rest.strip_prefix(&[0xff])?;
++        while let Some(after) = rest.strip_prefix(&[0xff]) {
++            rest = after;
++        }
++        let (&marker, after) = rest.split_first()?;
++        rest = after;
++        match marker {
++            // What follows the end is no part of this picture: a phone keeps
++            // a second one there, with its own place and time.
++            0xd9 => break,
++            0x00 | 0xd8 => return None,
++            _ if stands_alone(marker) => {
++                body.extend([0xff, marker]);
++                continue;
++            }
++            _ => {}
++        }
++        let length = usize::from(u16::from_be_bytes([*rest.first()?, *rest.get(1)?]));
++        let segment = rest.get(..length)?;
++        let content = segment.get(2..)?;
++        rest = &rest[length..];
++        match marker {
++            // JFIF: its fixed part only, since a small copy of the picture
++            // may follow, from before it was edited.
++            0xe0 => {
++                if let Some(fixed) = content.get(..12).filter(|at| at.starts_with(b"JFIF\0")) {
++                    head.extend([0xff, 0xe0, 0, 16]);
++                    head.extend(fixed);
++                    head.extend([0, 0]);
++                }
++                continue;
++            }
++            0xe1 => {
++                if let Some(exif) = content.strip_prefix(b"Exif\0\0") {
++                    // The first to say it counts, as for whoever opens it.
++                    turned = turned.or_else(|| image::metadata::Orientation::from_exif_chunk(exif));
++                }
++                continue;
++            }
++            0xe2 if !content.starts_with(b"ICC_PROFILE\0") => continue,
++            0xee if !content.starts_with(b"Adobe") => continue,
++            0xe2 | 0xee => {}
++            // The other application segments, and comments.
++            0xe3..=0xed | 0xef | 0xfe => continue,
++            // What the picture is made of: its size, tables and data.
++            0xc0..=0xc7 | 0xc9..=0xcf | 0xda..=0xdd => {}
++            // Nothing a photo has, so nothing is known of what it holds.
++            _ => return None,
++        }
++        body.extend([0xff, marker]);
++        body.extend(segment);
++        if marker == 0xda {
++            // The compressed picture runs to the next marker of its own: a
++            // 0xff in it is followed by 0, or by a restart.
++            let end = rest.windows(2).position(|pair| {
++                pair[0] == 0xff && pair[1] != 0 && pair[1] != 0xff && !stands_alone(pair[1])
++            })?;
++            body.extend(&rest[..end]);
++            rest = &rest[end..];
++        }
++    }
++    let mut out = Vec::with_capacity(head.len() + body.len() + 40);
++    out.extend([0xff, 0xd8]);
++    out.extend(head);
++    if let Some(way) = turned.filter(|way| *way != image::metadata::Orientation::NoTransforms) {
++        out.extend([0xff, 0xe1, 0, 34]);
++        out.extend(b"Exif\0\0");
++        // A little-endian TIFF with one entry: the orientation, a short.
++        out.extend([0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0]);
++        out.extend([0x12, 1, 3, 0, 1, 0, 0, 0, way.to_exif(), 0, 0, 0]);
++        out.extend([0, 0, 0, 0]);
++    }
++    out.extend(body);
++    out.extend([0xff, 0xd9]);
++    Some(out)
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use image::ImageDecoder as _;
++    use image::metadata::Orientation;
++
++    fn photo() -> Vec<u8> {
++        let picture =
++            image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([x as u8 * 2, y as u8 * 3, 90]));
++        let mut bytes = Vec::new();
++        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 90)
++            .encode_image(&picture)
++            .expect("encodes");
++        bytes
++    }
++
++    fn segment(marker: u8, content: &[u8]) -> Vec<u8> {
++        let mut bytes = vec![0xff, marker];
++        bytes.extend(u16::try_from(content.len() + 2).unwrap().to_be_bytes());
++        bytes.extend(content);
++        bytes
++    }
++
++    /// `segments` right after the start of a plain photo.
++    fn with(segments: &[Vec<u8>]) -> Vec<u8> {
++        let photo = photo();
++        [&photo[..2], &segments.concat(), &photo[2..]].concat()
++    }
++
++    /// EXIF with an orientation and a made-up GPS block after it.
++    fn exif(way: u8) -> Vec<u8> {
++        let mut content = b"Exif\0\0".to_vec();
++        content.extend([0x49, 0x49, 42, 0, 8, 0, 0, 0, 1, 0]);
++        content.extend([0x12, 1, 3, 0, 1, 0, 0, 0, way, 0, 0, 0, 0, 0, 0, 0]);
++        content.extend(b"GPS 25.2048 N 55.2708 E, Phone Model X, 2026:12:27");
++        segment(0xe1, &content)
++    }
++
++    fn has(bytes: &[u8], text: &[u8]) -> bool {
++        bytes.windows(text.len()).any(|at| at == text)
++    }
++
++    fn pixels(bytes: &[u8]) -> image::RgbImage {
++        image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg)
++            .expect("decodes")
++            .to_rgb8()
++    }
++
++    fn orientation(bytes: &[u8]) -> Orientation {
++        image::codecs::jpeg::JpegDecoder::new(std::io::Cursor::new(bytes))
++            .expect("reads")
++            .orientation()
++            .expect("reads")
++    }
++
++    #[test]
++    fn a_photo_without_anything_extra_is_the_same_file() {
++        assert_eq!(clean(&photo()), Some(photo()));
++    }
++
++    #[test]
++    fn the_place_the_phone_and_the_comments_go_and_the_picture_stays() {
++        let mut dirty = with(&[
++            exif(1),
++            segment(0xe1, b"http://ns.adobe.com/xap/1.0/\0<x>Secret Street</x>"),
++            segment(0xe2, b"MPF\0second picture index"),
++            segment(0xed, b"Photoshop 3.0\0Secret caption"),
++            segment(0xfe, b"Secret comment"),
++        ]);
++        // A second picture behind the first, as phones keep an HDR copy.
++        dirty.extend(with(&[exif(1)]));
++        let cleaned = clean(&dirty).expect("reads");
++        assert_eq!(cleaned, photo());
++        for told in [&b"GPS"[..], b"Phone Model", b"Secret", b"MPF"] {
++            assert!(has(&dirty, told) && !has(&cleaned, told));
++        }
++        assert_eq!(pixels(&cleaned), pixels(&photo()));
++    }
++
++    #[test]
++    fn a_photo_on_its_side_still_says_which_way_up_it_goes() {
++        for way in 2..=8 {
++            let cleaned = clean(&with(&[exif(way)])).expect("reads");
++            assert_eq!(orientation(&cleaned).to_exif(), way);
++            assert!(!has(&cleaned, b"GPS"));
++            assert_eq!(pixels(&cleaned), pixels(&photo()));
++            assert_eq!(clean(&cleaned), Some(cleaned.clone()), "cleaning again");
++        }
++        assert_eq!(orientation(&photo()), Orientation::NoTransforms);
++    }
++
++    #[test]
++    fn colours_keep_their_profile_and_a_small_copy_of_the_picture_goes() {
++        let profile = segment(0xe2, b"ICC_PROFILE\0\x01\x01wide colours");
++        let adobe = segment(0xee, b"Adobe\0\x64\0\0\0\0\x01");
++        let mut jfif = b"JFIF\0\x01\x02\0\0\x01\0\x01\x01\x01".to_vec();
++        jfif.extend([7, 7, 7]);
++        let plain = photo();
++        assert_eq!(&plain[2..4], &[0xff, 0xe0], "the fixture opens with JFIF");
++        let own = 4 + usize::from(u16::from_be_bytes([plain[4], plain[5]]));
++        let dirty = [
++            &plain[..2],
++            &segment(0xe0, &jfif),
++            &segment(0xe0, b"JFXX\0\x10small copy"),
++            &profile,
++            &adobe,
++            &plain[own..],
++        ]
++        .concat();
++        let cleaned = clean(&dirty).expect("reads");
++        assert!(has(&cleaned, &profile) && has(&cleaned, &adobe));
++        assert!(!has(&cleaned, b"small copy") && !has(&cleaned, &[7, 7, 7]));
++        assert_eq!(
++            &cleaned[2..20],
++            &segment(0xe0, b"JFIF\0\x01\x02\0\0\x01\0\x01\0\0")[..]
++        );
++    }
++
++    /// Restarts and stuffed bytes inside the compressed picture, and several
++    /// scans with tables between them, as a progressive photo has.
++    #[test]
++    fn the_compressed_picture_is_copied_whole() {
++        let scan = |data: &[u8]| [segment(0xda, &[1, 1, 0, 0, 63, 0]), data.to_vec()].concat();
++        let file = [
++            vec![0xff, 0xd8],
++            segment(0xdb, &[0; 65]),
++            scan(&[1, 0xff, 0, 2, 0xff, 0xd0, 3, 0xff, 0xd7, 4]),
++            segment(0xc4, &[0; 19]),
++            scan(&[5, 0xff, 0, 0xff, 0]),
++            vec![0xff, 0xd9],
++        ]
++        .concat();
++        assert_eq!(clean(&file), Some(file));
++    }
++
++    /// The first camera note decides which way up the photo goes, even when
++    /// it says it already is.
++    #[test]
++    fn a_second_camera_note_does_not_turn_the_photo() {
++        for (first, second) in [(1, 6), (6, 1), (3, 8)] {
++            let cleaned = clean(&with(&[exif(first), exif(second)])).expect("reads");
++            assert_eq!(orientation(&cleaned).to_exif(), first);
++        }
++    }
++
++    #[test]
++    fn what_no_photo_holds_is_not_passed_on() {
++        for marker in [0x02, 0xbf, 0xc8, 0xde, 0xf0, 0xfd] {
++            assert_eq!(clean(&with(&[segment(marker, b"Secret")])), None);
++        }
++    }
++
++    #[test]
++    fn a_broken_file_is_left_to_the_encoder() {
++        let photo = photo();
++        for broken in [
++            &b""[..],
++            b"GIF89a",
++            &[0xff, 0xd8],
++            &photo[..photo.len() / 2],
++            &photo[..photo.len() - 2],
++            &[0xff, 0xd8, 0xff, 0xe1, 0xff, 0xff, 1, 2],
++            &[0xff, 0xd8, 0xff, 0xe1, 0, 0],
++            &[0xff, 0xd8, 0, 0, 0],
++        ] {
++            assert_eq!(clean(broken), None);
++        }
++    }
++}
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index c591608..048d86d 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -17756,14 +17756,22 @@ struct InlinePhoto {
+ }
+ 
+ impl InlinePhoto {
+-    /// A JPEG goes as it is. Anything else is encoded afresh from its pixels,
+-    /// so nothing else its file holds is sent, whatever its name says it is.
++    /// A JPEG goes with its picture as it is, without what its camera wrote
++    /// about it (patched build, see `jpeg_clean`). Anything else is encoded
++    /// afresh from its pixels, so nothing else its file holds is sent,
++    /// whatever its name says it is.
+     fn from_file(bytes: Vec<u8>) -> Result<Self, String> {
+         let format = image::guess_format(&bytes).map_err(|error| error.to_string())?;
+         let picture = image::load_from_memory_with_format(&bytes, format)
+             .map_err(|error| error.to_string())?;
+         if format == image::ImageFormat::Jpeg {
+-            return Ok(Self::with_body(&picture, bytes, "image/jpeg"));
++            if let Some(bytes) = super::jpeg_clean::clean(&bytes) {
++                return Ok(Self::with_body(&picture, bytes, "image/jpeg"));
++            }
++            // Its layout could not be followed, so it is encoded again, the
++            // right way up: its own tag for that is lost too.
++            let upright = crate::bounded_image::decode_photo(&bytes)?;
++            return Self::from_pixels(&upright);
+         }
+         Self::from_pixels(&picture)
+     }

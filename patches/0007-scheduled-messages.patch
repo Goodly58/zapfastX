@@ -1,10 +1,10 @@
 diff --git a/src/app.rs b/src/app.rs
-index 4897f430..2d4c5223 100644
+index 6da8ead..ca1debf 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -6722,6 +6722,10 @@ impl App {
+@@ -7764,6 +7764,10 @@ impl App {
                  self.locale,
-                 "Not sent: view-once mode is available for one photo at a time.",
+                 "Not sent: view-once mode is available for one photo or video at a time.",
              ),
 +            Refusal::NotScheduled => crate::i18n::gettext(
 +                self.locale,
@@ -13,7 +13,7 @@ index 4897f430..2d4c5223 100644
          };
          self.toast_error(message.into_owned());
      }
-@@ -7652,6 +7656,63 @@ impl App {
+@@ -8818,6 +8822,64 @@ impl App {
          self.follow_outgoing();
      }
  
@@ -21,7 +21,8 @@ index 4897f430..2d4c5223 100644
 +    /// with the open chat's staged attachments, the text as their caption.
 +    pub(crate) fn schedule_text(&mut self, chat: ChatId, text: String, at: i64) {
 +        let text = text.trim().to_owned();
-+        let attaching = self.open_chat.as_deref() == Some(chat.as_str()) && !self.pending.is_empty();
++        let attaching =
++            self.open_chat.as_deref() == Some(chat.as_str()) && !self.pending.is_empty();
 +        if text.is_empty() && !attaching {
 +            return;
 +        }
@@ -78,10 +79,10 @@ index 4897f430..2d4c5223 100644
      pub(crate) fn composer_mentions(&self) -> Vec<ComposerMention> {
          self.composer_mentions.clone()
 diff --git a/src/backend.rs b/src/backend.rs
-index 48b40231..caaf6aeb 100644
+index 22fd145..b00c7bd 100644
 --- a/src/backend.rs
 +++ b/src/backend.rs
-@@ -229,6 +229,17 @@ pub enum Command {
+@@ -280,6 +280,17 @@ pub enum Command {
      FetchLinkPreview {
          url: String,
      },
@@ -99,9 +100,9 @@ index 48b40231..caaf6aeb 100644
      SendLocation {
          chat: ChatId,
          latitude: f64,
-@@ -1924,6 +1935,8 @@ pub enum Refusal {
+@@ -2124,6 +2135,8 @@ pub enum Refusal {
      QuoteUnavailable,
-     /// View-once sends must be one photo, not a document or batch.
+     /// View-once sends must be one photo or video, not a document or batch.
      UnsupportedViewOnce,
 +    /// Patched build: a scheduled message could not be kept to send later.
 +    NotScheduled,
@@ -109,18 +110,18 @@ index 48b40231..caaf6aeb 100644
  
  /// The content of a refused send.
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index db605c31..ab158b8b 100644
+index df60348..169a33b 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1492,6 +1492,7 @@ pub async fn run(
+@@ -1584,6 +1584,7 @@ pub async fn run(
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
 +    crate::scheduled::load(&worker.archive, &worker.dirs.id, &worker.dirs.state);
      worker.backfill();
+     worker.backfill_group_invites();
      worker.backfill_wrapped_stickers();
-     worker.backfill_extended_polls();
-@@ -1597,6 +1598,12 @@ pub async fn run(
+@@ -1690,6 +1691,12 @@ pub async fn run(
              }
              _ = tick.tick() => {
                  worker.watch_link();
@@ -133,33 +134,35 @@ index db605c31..ab158b8b 100644
                  worker.reveal_unconfirmed_after_grace();
                  worker.settle_presence();
                  worker.refresh_legacy_preferences();
-@@ -5637,6 +5644,8 @@ impl Worker {
-         }
-         let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
+@@ -5958,6 +5965,8 @@ impl Worker {
          let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
+         let _ = std::fs::remove_dir_all(self.dirs.sticker_cache_dir());
+         self.emit_stickers();
 +        // Patched build: the unlinked account's scheduled messages go too.
 +        crate::scheduled::forget(&self.dirs.id, &self.dirs.state);
          self.emit(Event::Chats(Vec::new()));
          self.emit_labels();
          self.emit_communities();
-@@ -8493,6 +8502,15 @@ impl Worker {
-                 preview,
-             } => self.send_text(chat, text, quoting, mentions, preview),
-             Command::FetchLinkPreview { url } => self.fetch_link_preview(url),
+@@ -8973,6 +8982,17 @@ impl Worker {
+                 contact,
+                 name,
+             } => self.send_contact(chat, &contact, name),
 +            Command::ScheduleText(item, attachments) => self.schedule(item, attachments),
 +            Command::ScheduleKept(id, copies) => self.scheduled_copies(id, copies),
 +            Command::CancelScheduled(id) => {
 +                if let Err(error) = crate::scheduled::cancel(&self.archive, &self.dirs.state, id) {
 +                    // Still queued, so it is listed again.
 +                    crate::scheduled::load(&self.archive, &self.dirs.id, &self.dirs.state);
-+                    self.emit(Event::Error(format!("Could not cancel the scheduled message: {error}")));
++                    self.emit(Event::Error(format!(
++                        "Could not cancel the scheduled message: {error}"
++                    )));
 +                }
 +            }
              Command::SendLocation {
                  chat,
                  latitude,
-@@ -13306,6 +13324,195 @@ impl Worker {
-         (self.send_turns.insert(chat.clone(), next), turn)
+@@ -14320,6 +14340,198 @@ impl Worker {
+         take_turn(&mut self.send_turns, self.privacy_generation, chat)
      }
  
 +    /// Patched build: queues a scheduled message at once, with its files
@@ -293,7 +296,10 @@ index db605c31..ab158b8b 100644
 +        let message = if locked {
 +            format!("A scheduled message was not sent: {why}.")
 +        } else {
-+            format!("A scheduled message was not sent: {why}. It was: {}", item.preview())
++            format!(
++                "A scheduled message was not sent: {why}. It was: {}",
++                item.preview()
++            )
 +        };
 +        self.emit(Event::Error(message));
 +    }
@@ -355,23 +361,23 @@ index db605c31..ab158b8b 100644
      fn send_files(
          &mut self,
 diff --git a/src/lib.rs b/src/lib.rs
-index 8a8ff7c6..101614c7 100644
+index 28b2f98..91a7ed9 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -52,6 +52,7 @@ pub mod privacy;
+@@ -55,6 +55,7 @@ pub mod privacy;
  pub mod proxy;
  pub mod qr;
  pub mod safety;
 +pub mod scheduled;
  pub mod settings;
  pub mod single_instance;
- pub mod sticker_meta;
+ pub mod sounds;
 diff --git a/src/scheduled.rs b/src/scheduled.rs
 new file mode 100644
-index 00000000..9dcab3db
+index 0000000..c7f06ba
 --- /dev/null
 +++ b/src/scheduled.rs
-@@ -0,0 +1,869 @@
+@@ -0,0 +1,925 @@
 +//! Patched build: messages written now and sent later.
 +//!
 +//! Each account's backend keeps its queue in the archive's meta table, so it
@@ -438,7 +444,10 @@ index 00000000..9dcab3db
 +/// An attachment as the composer hands it over to be scheduled.
 +#[derive(Debug)]
 +pub enum Attachment {
-+    File { path: PathBuf, document: bool },
++    File {
++        path: PathBuf,
++        document: bool,
++    },
 +    /// A pasted picture as straight-alpha RGBA, kept as a PNG.
 +    Picture {
 +        width: u32,
@@ -543,7 +552,11 @@ index 00000000..9dcab3db
 +/// until its copy is made, and each pasted picture written out as a PNG, as
 +/// it lives nowhere else. The attachments stay the caller's, to go back to
 +/// the composer if this fails.
-+pub fn prepare(state: &Path, id: u64, attachments: &[Attachment]) -> Result<Vec<ScheduledFile>, String> {
++pub fn prepare(
++    state: &Path,
++    id: u64,
++    attachments: &[Attachment],
++) -> Result<Vec<ScheduledFile>, String> {
 +    let mut files = Vec::new();
 +    for (index, attachment) in attachments.iter().enumerate() {
 +        match attachment {
@@ -900,7 +913,11 @@ index 00000000..9dcab3db
 +/// The hour and minute of "21:30" or "9:05".
 +fn clock_of(text: &str) -> Option<(i8, i8)> {
 +    let (hour, minute) = text.trim().split_once(':')?;
-+    let hour: i8 = hour.trim().parse().ok().filter(|hour| (0..24).contains(hour))?;
++    let hour: i8 = hour
++        .trim()
++        .parse()
++        .ok()
++        .filter(|hour| (0..24).contains(hour))?;
 +    let minute: i8 = minute
 +        .trim()
 +        .parse()
@@ -1048,7 +1065,12 @@ index 00000000..9dcab3db
 +
 +    #[test]
 +    fn the_preview_names_the_files_then_the_text() {
-+        let mut item = Scheduled::new("1@s.whatsapp.net".into(), "for you\nmore".into(), Vec::new(), 0);
++        let mut item = Scheduled::new(
++            "1@s.whatsapp.net".into(),
++            "for you\nmore".into(),
++            Vec::new(),
++            0,
++        );
 +        assert_eq!(item.preview(), "for you");
 +        item.files = vec![file("dir/song.mp3", false)];
 +        assert_eq!(item.preview(), "song.mp3 · for you");
@@ -1097,13 +1119,24 @@ index 00000000..9dcab3db
 +        item.files = files.clone();
 +        add(&archive, &me(), item).unwrap();
 +        let originals_left = originals(state.path(), 42, &files);
-+        assert_eq!(originals_left.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [0, 1]);
++        assert_eq!(
++            originals_left
++                .iter()
++                .map(|(index, _)| *index)
++                .collect::<Vec<_>>(),
++            [0, 1]
++        );
 +        let copies = copy_originals(state.path(), 42, &originals_left).unwrap();
 +        assert!(use_copies(&archive, &me(), 42, &copies).unwrap());
 +        std::fs::remove_dir_all(source.path()).unwrap();
 +
 +        let queued = stored(&archive).unwrap().remove(0);
-+        assert!(queued.files.iter().all(|kept| kept.path.starts_with(state.path())));
++        assert!(
++            queued
++                .files
++                .iter()
++                .all(|kept| kept.path.starts_with(state.path()))
++        );
 +        assert_eq!(queued.files[0].path.file_name().unwrap(), "song.mp3");
 +        assert_eq!(std::fs::read(&queued.files[0].path).unwrap(), b"music");
 +        assert_eq!(std::fs::read(&queued.files[1].path).unwrap(), b"other");
@@ -1114,7 +1147,10 @@ index 00000000..9dcab3db
 +        assert!(stored(&archive).unwrap().is_empty());
 +        assert!(!files_dir(state.path(), 42).exists());
 +        assert!(for_chat(&me(), chat).is_empty());
-+        assert!(!use_copies(&archive, &me(), 42, &copies).unwrap(), "a cancelled message takes no copies");
++        assert!(
++            !use_copies(&archive, &me(), 42, &copies).unwrap(),
++            "a cancelled message takes no copies"
++        );
 +    }
 +
 +    #[test]
@@ -1148,14 +1184,22 @@ index 00000000..9dcab3db
 +                rgba: vec![0; 3],
 +            }],
 +        );
-+        assert!(short.is_err(), "a picture missing pixels is refused, not encoded");
++        assert!(
++            short.is_err(),
++            "a picture missing pixels is refused, not encoded"
++        );
 +    }
 +
 +    #[test]
 +    fn a_cancel_after_the_send_keeps_the_files_it_reads() {
 +        let archive = Archive::in_memory().unwrap();
 +        let state = tempfile::tempdir().unwrap();
-+        add(&archive, &me(), message("sent-then-cancelled@s.whatsapp.net", 61, 100)).unwrap();
++        add(
++            &archive,
++            &me(),
++            message("sent-then-cancelled@s.whatsapp.net", 61, 100),
++        )
++        .unwrap();
 +        std::fs::create_dir_all(files_dir(state.path(), 61)).unwrap();
 +        assert_eq!(take_due(&archive, 200).len(), 1);
 +        mark_sent(state.path(), 61);
@@ -1172,8 +1216,20 @@ index 00000000..9dcab3db
 +        let chat = "shared-group@g.us";
 +        add(&archive, &me(), message(chat, 71, 100)).unwrap();
 +        show(&other, message(chat, 72, 100));
-+        assert_eq!(for_chat(&me(), chat).iter().map(|item| item.id).collect::<Vec<_>>(), [71]);
-+        assert_eq!(for_chat(&other, chat).iter().map(|item| item.id).collect::<Vec<_>>(), [72]);
++        assert_eq!(
++            for_chat(&me(), chat)
++                .iter()
++                .map(|item| item.id)
++                .collect::<Vec<_>>(),
++            [71]
++        );
++        assert_eq!(
++            for_chat(&other, chat)
++                .iter()
++                .map(|item| item.id)
++                .collect::<Vec<_>>(),
++            [72]
++        );
 +        std::fs::create_dir_all(files_dir(state.path(), 72)).unwrap();
 +        forget(&other, state.path());
 +        assert!(for_chat(&other, chat).is_empty());
@@ -1191,7 +1247,13 @@ index 00000000..9dcab3db
 +        let due = take_due(&archive, 200);
 +        assert_eq!(due.iter().map(|item| item.id).collect::<Vec<_>>(), [1]);
 +        assert!(take_due(&archive, 200).is_empty());
-+        assert_eq!(for_chat(&me(), chat).iter().map(|item| item.id).collect::<Vec<_>>(), [2]);
++        assert_eq!(
++            for_chat(&me(), chat)
++                .iter()
++                .map(|item| item.id)
++                .collect::<Vec<_>>(),
++            [2]
++        );
 +        cancel(&archive, Path::new("unused"), 2).unwrap();
 +    }
 +
@@ -1242,10 +1304,10 @@ index 00000000..9dcab3db
 +    }
 +}
 diff --git a/src/ui/attachment_preview.rs b/src/ui/attachment_preview.rs
-index 376017c4..13d61007 100644
+index a0b0598..da6719b 100644
 --- a/src/ui/attachment_preview.rs
 +++ b/src/ui/attachment_preview.rs
-@@ -161,7 +161,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
+@@ -162,7 +162,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                              });
                      },
                  );
@@ -1254,7 +1316,7 @@ index 376017c4..13d61007 100644
                      ui,
                      Icon::Send,
                      44.0,
-@@ -170,8 +170,21 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
+@@ -171,8 +171,21 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) -> bool {
                      palette.on_accent,
                      crate::i18n::gettext(app.locale, "Send").as_ref(),
                  )
@@ -1279,10 +1341,10 @@ index 376017c4..13d61007 100644
          });
      if let Some(index) = remove {
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 22486041..e04f028c 100644
+index ef53fae..661e0b1 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -1688,6 +1688,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -1717,6 +1717,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
              {
                  unsent_voice_strip(app, ui, samples);
              }
@@ -1290,7 +1352,7 @@ index 22486041..e04f028c 100644
              if app.editing.is_some() {
                  edit_strip(app, ui);
              } else if let Some(reply_id) = app.reply_to.clone() {
-@@ -2242,7 +2243,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2275,7 +2276,7 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                      } else {
                          Icon::Send
                      };
@@ -1299,7 +1361,7 @@ index 22486041..e04f028c 100644
                          ui,
                          icon_kind,
                          button_width,
-@@ -2251,11 +2252,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
+@@ -2284,11 +2285,20 @@ fn composer(app: &mut App, ui: &mut egui::Ui, chat: &Chat, review_send: Option<b
                          icon,
                          crate::i18n::gettext(app.locale, "Send").as_ref(),
                      )
@@ -1323,7 +1385,7 @@ index 22486041..e04f028c 100644
                  });
                  }
              },
-@@ -2663,6 +2673,129 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
+@@ -2739,6 +2749,133 @@ fn upload_strips(app: &mut App, ui: &mut egui::Ui, chat: &str) {
      }
  }
  
@@ -1391,28 +1453,32 @@ index 22486041..e04f028c 100644
 +        }
 +    }
 +    let id = egui::Id::unique("schedule-at");
-+    let mut custom = ui.data(|data| data.get_temp::<String>(id)).unwrap_or_default();
++    let mut custom = ui
++        .data(|data| data.get_temp::<String>(id))
++        .unwrap_or_default();
 +    // The day the typed time is on, from today up to six days ahead.
 +    let day_id = egui::Id::unique("schedule-day");
 +    let mut day = ui.data(|data| data.get_temp::<i64>(day_id)).unwrap_or(0);
 +    ui.horizontal(|ui| {
 +        if ui
 +            .add_enabled(day > 0, egui::Button::new("‹").small())
-+            .on_hover_text("Earlier day")
++            .bidi_hover_text("Earlier day")
 +            .clicked()
 +        {
 +            day -= 1;
 +        }
-+        ui.add_sized(
-+            vec2(76.0, 18.0),
-+            egui::Label::new(crate::scheduled::day_label(now, day)),
++        let shown = crate::bidi::label_widget(
++            ui,
++            crate::scheduled::day_label(now, day),
++            egui::TextWrapMode::Extend,
 +        );
++        ui.add_sized(vec2(76.0, 18.0), shown);
 +        if ui
 +            .add_enabled(
 +                day < crate::scheduled::LAST_DAY,
 +                egui::Button::new("›").small(),
 +            )
-+            .on_hover_text("Later day")
++            .bidi_hover_text("Later day")
 +            .clicked()
 +        {
 +            day += 1;
@@ -1423,7 +1489,7 @@ index 22486041..e04f028c 100644
 +    ui.horizontal(|ui| {
 +        let field = ui.add(
 +            egui::TextEdit::singleline(&mut custom)
-+                .hint_text("21:30")
++                .bidi_hint_text(ui, "21:30", egui::FontSelection::Default)
 +                .desired_width(56.0),
 +        );
 +        // Enter in the field sends at that time, as the button does.
@@ -1452,4 +1518,4 @@ index 22486041..e04f028c 100644
 +
  fn edit_strip(app: &mut App, ui: &mut egui::Ui) {
      let palette = app.palette;
-     widgets::raised(ui, &palette, strip_frame(&palette), |ui| {
+     let rtl = app.locale.rtl();

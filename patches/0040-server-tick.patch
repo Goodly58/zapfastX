@@ -1,0 +1,1263 @@
+diff --git a/src/app.rs b/src/app.rs
+index 342e67b..03b5eee 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -4843,6 +4843,7 @@ impl App {
+     /// Whether an outgoing message is still editable.
+     pub fn can_edit(&self, message: &Message) -> bool {
+         message.from_me
++            && message.known_to_phone()
+             && message.content.editable_text().is_some()
+             && crate::util::now() - message.timestamp <= EDIT_WINDOW.as_secs() as i64
+     }
+@@ -4858,6 +4859,7 @@ impl App {
+     pub fn can_revoke(&self, message: &Message) -> bool {
+         (message.from_me || self.moderates(&message.chat) && message.admin_revocable())
+             && !matches!(message.content, Content::Revoked)
++            && !(message.from_me && message.status == Delivery::Pending)
+             && crate::util::now() - message.timestamp <= REVOKE_WINDOW.as_secs() as i64
+     }
+ 
+diff --git a/src/archive/sending.rs b/src/archive/sending.rs
+index d7fff78..d89786d 100644
+--- a/src/archive/sending.rs
++++ b/src/archive/sending.rs
+@@ -95,17 +95,27 @@ impl Archive {
+     /// received it are dropped, so the new send's audience replaces them.
+     /// Returns false, changing nothing, unless it is ours and failed.
+     pub fn retry_send(&self, chat: &str, id: &str) -> Result<bool> {
++        self.ready_send(chat, id, Delivery::Failed)
++    }
++
++    /// ZapFastX: readies one of our messages that is still on its way for
++    /// another send in the same way, as it may have been lost.
++    pub fn send_again(&self, chat: &str, id: &str) -> Result<bool> {
++        self.ready_send(chat, id, Delivery::Pending)
++    }
++
++    fn ready_send(&self, chat: &str, id: &str, from: Delivery) -> Result<bool> {
+         let transaction = Batch::begin(&self.connection)?;
+-        let failed = transaction
++        let ready = transaction
+             .query_row(
+                 "SELECT 1 FROM messages
+                  WHERE chat = ?1 AND id = ?2 AND from_me = 1 AND status = ?3",
+-                params![chat, id, status_rank(Delivery::Failed)],
++                params![chat, id, status_rank(from)],
+                 |_| Ok(()),
+             )
+             .optional()?
+             .is_some();
+-        if !failed {
++        if !ready {
+             return Ok(false);
+         }
+         transaction.execute(
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 048d86d..321be33 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -75,6 +75,8 @@ mod prefetch;
+ mod quote_recovery;
+ /// Patched build.
+ mod resends;
++/// ZapFastX: a message's first tick waits for the server.
++mod server_tick;
+ mod star_recovery;
+ mod statuses;
+ mod sticker_pace;
+@@ -1496,6 +1498,7 @@ pub async fn run(
+         account_session: 0,
+         communities_refresh_generation: 0,
+         early_acks: HashMap::new(),
++        links: Default::default(),
+         pin_generation: HashMap::new(),
+         reactions_sending: HashMap::new(),
+         withheld_pages: Vec::new(),
+@@ -1777,6 +1780,7 @@ pub async fn run(
+                 // Patched build: quoted messages the archive lacks.
+                 worker.pump_quote_recovery();
+                 worker.expire_timer_acks();
++                worker.check_unanswered(Instant::now());
+                 worker.prune_waiting_receipts();
+                 worker.reconcile_call().await;
+             }
+@@ -1784,6 +1788,8 @@ pub async fn run(
+         // A send finishes on a command or an event: tell a closed window.
+         worker.settle_send_waiters();
+     }
++    // ZapFastX: see `server_tick`.
++    worker.finish_sends(&mut inbox, &mut wa_events).await;
+     worker.stop_chat_export().await;
+     worker.shutdown_call().await;
+     worker.settle_sticker_uploads();
+@@ -2124,7 +2130,7 @@ struct FileSendOptions {
+ #[derive(Clone)]
+ enum AwaitingAck {
+     /// One of our sent messages, not yet placed at the server's time.
+-    Message(ChatId),
++    Message(server_tick::Unacked),
+     /// A direct disappearing-timer change, not yet accepted.
+     Timer(disappearing::TimerAck),
+ }
+@@ -2329,6 +2335,8 @@ struct Worker {
+     /// Message acks seen before their `TimerSet`, by message id and bounded in
+     /// time and count.
+     early_acks: HashMap<String, disappearing::EarlyAck>,
++    /// ZapFastX: the connections our unanswered messages were written to.
++    links: server_tick::Links,
+     /// Bumped when the account unlinks, so a late completion (a timer's or a
+     /// group edit's) or ack from the old session is ignored rather than
+     /// written to the next one.
+@@ -3437,7 +3445,7 @@ impl Worker {
+             return;
+         }
+         match self.awaiting_ack.get(&ack.id).cloned() {
+-            Some(AwaitingAck::Message(chat)) => self.place_sent_message(chat, ack),
++            Some(AwaitingAck::Message(unacked)) => self.message_ack(unacked, ack),
+             Some(AwaitingAck::Timer(_)) => self.settle_timer_ack(ack),
+             // An ack can outrun the completion that names the timer change it
+             // belongs to; hold it briefly, bounded in time and count.
+@@ -3466,8 +3474,6 @@ impl Worker {
+                 }
+                 if changed || filed.unwrap_or(false) {
+                     self.emit_message(&chat, &ack.id);
+-                }
+-                if changed {
+                     self.emit_chat(&chat);
+                 }
+             }
+@@ -4609,7 +4615,9 @@ impl Worker {
+         self.abandon_forwards();
+         // Acks belong to the session that sent; the next one never answers.
+         self.clear_timer_saving();
+-        self.awaiting_ack.clear();
++        // ZapFastX: it sends our unanswered messages again instead.
++        self.awaiting_ack
++            .retain(|_, awaiting| matches!(awaiting, AwaitingAck::Message(_)));
+         self.early_acks.clear();
+         if let Some(handle) = self.handle.take()
+             && tokio::time::timeout(Duration::from_secs(5), handle.shutdown())
+@@ -5387,6 +5395,7 @@ impl Worker {
+                 self.remember_identity(pn, lid, name);
+                 self.drop_own_chat_calls();
+                 self.set_status(LinkStatus::Connected);
++                self.link_made();
+                 self.fetch_blocklist();
+                 self.retry_message_removals();
+                 self.refresh_communities();
+@@ -7686,10 +7695,7 @@ impl Worker {
+         }
+         // Only a stored message can be moved to the server's time.
+         if sending {
+-            self.awaiting_ack.insert(
+-                message.id.clone(),
+-                AwaitingAck::Message(message.chat.clone()),
+-            );
++            self.await_ack(&message.chat, &message.id);
+         }
+         self.retire_local_call_twins(&message);
+         if existing
+@@ -11280,6 +11286,7 @@ impl Worker {
+                 }
+             }
+             Command::Sent { chat, id, error } => {
++                self.send_reported(&id);
+                 let completed = self.interactive_sending.iter().find_map(
+                     |((pending_chat, source), pending_id)| {
+                         (pending_chat == &chat && pending_id == &id).then(|| source.clone())
+@@ -11317,32 +11324,21 @@ impl Worker {
+                     }
+                     error => error,
+                 };
+-                let status = match &error {
+-                    Some(_) => Delivery::Failed,
+-                    None => Delivery::Sent,
+-                };
+-                if error.is_some() {
+-                    // A failed send is never acked; a retry stores the row again.
+-                    self.awaiting_ack.remove(&id);
+-                }
+-                // The note goes only once the outcome is filed: a message
+-                // left pending without it would never be offered again.
+-                if self
+-                    .archive
+-                    .set_status(&chat, &id, status, crate::util::now())
+-                    .is_ok()
+-                {
+-                    let _ = self.archive.sending_finished(&chat, &id);
++                // ZapFastX: a message that was written waits for the server's
++                // answer, which gives it its tick or refuses it.
++                match error {
++                    Some(error) if !self.lost_again(&id, &error) => {
++                        // A failed send is never acked; a retry stores the
++                        // row again.
++                        self.awaiting_ack.remove(&id);
++                        self.not_sent(&chat, &id);
++                        self.say_not_sent(&failure_text(self.locale, &error));
++                    }
++                    Some(_) => {}
++                    None => self.message_written(&chat, &id),
+                 }
+-                self.emit_message(&chat, &id);
+-                self.emit_chat(&chat);
+                 self.advance_serial_forward(&id);
+-                if let Some(error) = error {
+-                    self.emit(Event::Error(
+-                        crate::i18n::gettext(self.locale, "Message not sent: {error}")
+-                            .replace("{error}", &failure_text(self.locale, &error)),
+-                    ));
+-                }
++                self.send_next_again();
+             }
+             Command::Downloaded {
+                 card,
+@@ -12261,8 +12257,7 @@ impl Worker {
+                 return;
+             }
+         }
+-        self.awaiting_ack
+-            .insert(id.clone(), AwaitingAck::Message(chat.clone()));
++        self.await_ack(&chat, &id);
+         self.emit_message(&chat, &id);
+         self.emit_chat(&chat);
+         tokio::spawn(send_outgoing(
+@@ -12602,6 +12597,7 @@ impl Worker {
+         let at = crate::util::now();
+         let mut chats = HashSet::new();
+         for (chat, id) in &messages {
++            self.awaiting_ack.remove(id);
+             let _ = self.archive.set_status(chat, id, Delivery::Failed, at);
+             self.emit_message(chat, id);
+             chats.insert(chat.clone());
+@@ -15450,11 +15446,12 @@ impl Worker {
+     /// Marks a filed row whose send was dropped as failed, so its clock does
+     /// not wait for a send that never comes.
+     fn settle_unsent(&mut self, chat: &str, id: &str) {
++        // ZapFastX: also of a row that is gone by now.
++        self.awaiting_ack.remove(id);
+         if !matches!(self.archive.message(chat, id), Ok(Some(row)) if row.status == Delivery::Pending)
+         {
+             return;
+         }
+-        self.awaiting_ack.remove(id);
+         let _ = self
+             .archive
+             .set_status(chat, id, Delivery::Failed, crate::util::now());
+@@ -26838,6 +26835,7 @@ mod receipt_tests {
+             account_session: 0,
+             communities_refresh_generation: 0,
+             early_acks: HashMap::new(),
++            links: Default::default(),
+             pin_generation: HashMap::new(),
+             reactions_sending: HashMap::new(),
+             withheld_pages: Vec::new(),
+@@ -27142,6 +27140,7 @@ mod receipt_tests {
+                 error: None,
+             })
+             .await;
++        worker.server_ack(&server_tick::tests::answer("done", Some(2), None));
+ 
+         // What the next start does, while no send runs.
+         assert_eq!(worker.archive.fail_cut_off_sends().expect("cut off"), 1);
+@@ -27166,6 +27165,7 @@ mod receipt_tests {
+                 error: None,
+             })
+             .await;
++        worker.server_ack(&server_tick::tests::answer("m", Some(1), None));
+ 
+         assert_eq!(own_status(&worker, "m"), Delivery::Sent);
+         assert_eq!(worker.archive.fail_cut_off_sends().expect("cut off"), 0);
+@@ -27187,6 +27187,7 @@ mod receipt_tests {
+                 error: None,
+             })
+             .await;
++        worker.server_ack(&server_tick::tests::answer("m", Some(1), None));
+         crate::archive::tests::accept_status(&worker.archive);
+ 
+         assert_eq!(
+@@ -31615,6 +31616,7 @@ mod receipt_tests {
+                 .timestamp,
+             200
+         );
++        assert_eq!(own_status(&worker, "mine"), Delivery::Failed);
+         // The refused ack did not drop the entry: a plain ack still places it.
+         let timed = wa_events::ServerAck::builder()
+             .id("mine".to_owned())
+@@ -31631,6 +31633,7 @@ mod receipt_tests {
+                 .timestamp,
+             140
+         );
++        assert_eq!(own_status(&worker, "mine"), Delivery::Sent);
+     }
+ 
+     /// A message the phone already read still reaches the interface, without
+@@ -31771,6 +31774,9 @@ mod receipt_tests {
+             })
+             .await;
+         worker.settle_send_waiters();
++        assert!(waiting.try_recv().is_err(), "WhatsApp has not answered");
++        worker.server_ack(&server_tick::tests::answer("mine", Some(200), None));
++        worker.settle_send_waiters();
+         assert_eq!(waiting.try_recv(), Ok(()));
+ 
+         // An attachment still uploading has no message yet.
+diff --git a/src/backend/worker/disappearing.rs b/src/backend/worker/disappearing.rs
+index f8e80a2..bfb6eaa 100644
+--- a/src/backend/worker/disappearing.rs
++++ b/src/backend/worker/disappearing.rs
+@@ -1032,7 +1032,11 @@ mod tests {
+             })
+             .collect();
+         assert_eq!(saving, [(lid.to_owned(), false), (PEER.to_owned(), false)]);
+-        assert!(worker.awaiting_ack.is_empty());
++        // Our message is sent again by the next session.
++        assert!(matches!(
++            worker.awaiting_ack.drain().collect::<Vec<_>>().as_slice(),
++            [(id, AwaitingAck::Message(_))] if id == "ordinary-message"
++        ));
+         worker.stop_bot().await;
+         assert!(
+             events.try_iter().next().is_none(),
+diff --git a/src/backend/worker/server_tick.rs b/src/backend/worker/server_tick.rs
+new file mode 100644
+index 0000000..f170b2b
+--- /dev/null
++++ b/src/backend/worker/server_tick.rs
+@@ -0,0 +1,897 @@
++//! ZapFastX: a message of ours shows its first tick once WhatsApp has it.
++//!
++//! The library reports a send as done when it has been written to the
++//! connection. That says nothing about WhatsApp: the connection can drop with
++//! the message still in it, and the server can refuse the message, which it
++//! says in its acknowledgement. The message therefore keeps its clock until
++//! the server acknowledges it, as in WhatsApp:
++//!
++//! - A refused message shows as not sent, with the reason.
++//! - One still unacknowledged when the connection came back is sent again
++//!   with the same id, so a copy that did arrive is not shown twice.
++//! - One the server never answers, on a connection that kept working long
++//!   after it was written, did reach it, and gets its tick.
++
++use super::*;
++
++/// How often a message is sent again by itself after the connection dropped.
++/// One that ends the connection each time must not do so for ever.
++const SENDS_AGAIN: u8 = 3;
++/// Five-second checks on one working connection after which an unanswered
++/// message counts as sent. By then the connection has carried answers to
++/// later requests: `link_watch` ends one that is silent for two minutes.
++const PATIENCE: u32 = 30;
++/// Checks after which one that could not be sent again, on a connection that
++/// did not drop after all, is given up.
++const LOST_PATIENCE: u32 = 6;
++/// Checks that catch up after a stall come at once and count as one.
++const CHECK_GAP: Duration = Duration::from_secs(4);
++/// How long quitting waits for the answers to what was just sent.
++const QUIT_PATIENCE: Duration = Duration::from_secs(2);
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Stage {
++    /// Its send has not reported yet.
++    Going,
++    /// Written to the connection, with no answer yet.
++    Written,
++    /// Sending it again failed, as the connection dropped once more.
++    Lost,
++    /// Answered without a time, which may still follow.
++    Accepted,
++    /// Refused. An acceptance can still follow a send by the library.
++    Refused,
++}
++
++/// A message of ours the server has not placed yet.
++#[derive(Clone, Debug)]
++pub(super) struct Unacked {
++    /// Where it was filed: a phone number learned since may have moved it.
++    chat: ChatId,
++    stage: Stage,
++    /// The connection its send began on, as `Links` counts them.
++    link: u64,
++    /// Its place among our messages, in the order they were sent.
++    place: u64,
++    /// How often it was sent again by itself.
++    again: u8,
++    /// Checks passed since it was written, or lost.
++    checks: u32,
++    /// Why it could not be sent again.
++    why: Option<String>,
++}
++
++/// The connections made so far, and what is sent again after one.
++#[derive(Default)]
++pub(super) struct Links {
++    made: u64,
++    /// Messages of ours sent so far.
++    sent: u64,
++    /// When unanswered messages were last checked.
++    checked: Option<Instant>,
++    /// Messages to send again, in their order.
++    queue: VecDeque<String>,
++    /// The one being sent again. The next follows when it reports.
++    again: Option<String>,
++}
++
++#[cfg(test)]
++impl From<&str> for Unacked {
++    fn from(chat: &str) -> Self {
++        Self {
++            chat: chat.to_owned(),
++            stage: Stage::Going,
++            link: 0,
++            place: 0,
++            again: 0,
++            checks: 0,
++            why: None,
++        }
++    }
++}
++
++impl Worker {
++    /// Expects the server's answer to a message of ours about to be sent.
++    pub(super) fn await_ack(&mut self, chat: &str, id: &str) {
++        self.links.sent += 1;
++        let unacked = Unacked {
++            chat: chat.to_owned(),
++            stage: Stage::Going,
++            link: self.links.made,
++            place: self.links.sent,
++            again: 0,
++            checks: 0,
++            why: None,
++        };
++        self.awaiting_ack
++            .insert(id.to_owned(), AwaitingAck::Message(unacked));
++    }
++
++    fn unacked(&mut self, id: &str) -> Option<&mut Unacked> {
++        match self.awaiting_ack.get_mut(id) {
++            Some(AwaitingAck::Message(unacked)) => Some(unacked),
++            _ => None,
++        }
++    }
++
++    fn own_status(&self, chat: &str, id: &str) -> Option<Delivery> {
++        let stored = self.archive.message(chat, id).ok().flatten()?;
++        stored.from_me.then_some(stored.status)
++    }
++
++    /// Settles the server's answer to one of our messages.
++    pub(super) fn message_ack(&mut self, unacked: Unacked, ack: &wa_events::ServerAck) {
++        let chat = self.canonical_str(&unacked.chat);
++        if let Some(code) = &ack.error {
++            self.refused_by_server(&chat, &ack.id, code);
++        } else if ack.timestamp.is_some() {
++            self.place_sent_message(chat, ack);
++        } else {
++            self.accepted(&chat, &ack.id);
++            if let Some(unacked) = self.unacked(&ack.id) {
++                unacked.stage = Stage::Accepted;
++            }
++        }
++    }
++
++    /// Shows a message's first tick.
++    fn accepted(&mut self, chat: &str, id: &str) {
++        match self
++            .archive
++            .set_status(chat, id, Delivery::Sent, crate::util::now())
++        {
++            Ok(changed) => {
++                let _ = self.archive.sending_finished(chat, id);
++                if changed {
++                    self.emit_message(chat, id);
++                    self.emit_chat(chat);
++                }
++            }
++            Err(error) => log::warn!("could not file that a message was sent: {error}"),
++        }
++    }
++
++    /// Shows a message the server refused as not sent. A refusal after it
++    /// went out is of another copy, for a device that asked for one.
++    fn refused_by_server(&mut self, chat: &str, id: &str, code: &str) {
++        if self.own_status(chat, id) != Some(Delivery::Pending) {
++            return;
++        }
++        log::warn!("WhatsApp refused a message ({code})");
++        if let Some(unacked) = self.unacked(id) {
++            unacked.stage = Stage::Refused;
++        }
++        let reason = refusal(self.locale, code);
++        self.not_sent(chat, id);
++        self.say_not_sent(&reason);
++    }
++
++    /// Files a message as not sent.
++    pub(super) fn not_sent(&mut self, chat: &str, id: &str) {
++        // The note goes only once the outcome is filed: a message left
++        // pending without it would never be offered again.
++        if self
++            .archive
++            .set_status(chat, id, Delivery::Failed, crate::util::now())
++            .is_ok()
++        {
++            let _ = self.archive.sending_finished(chat, id);
++        }
++        self.emit_message(chat, id);
++        self.emit_chat(chat);
++    }
++
++    pub(super) fn say_not_sent(&self, reason: &str) {
++        self.emit(Event::Error(
++            crate::i18n::gettext(self.locale, "Message not sent: {error}")
++                .replace("{error}", reason),
++        ));
++    }
++
++    /// A message was written to the connection: its answer is awaited.
++    pub(super) fn message_written(&mut self, chat: &str, id: &str) {
++        match self.own_status(chat, id) {
++            Some(Delivery::Pending) => {}
++            // Its answer, or a receipt, came before the send reported. A time
++            // for it may follow.
++            Some(_) => {
++                if let Some(unacked) = self.unacked(id)
++                    && unacked.stage == Stage::Going
++                {
++                    unacked.stage = Stage::Accepted;
++                }
++                return;
++            }
++            // Deleted meanwhile.
++            None => {
++                if self.unacked(id).is_some() {
++                    self.awaiting_ack.remove(id);
++                }
++                return;
++            }
++        }
++        if self.unacked(id).is_none() {
++            self.await_ack(chat, id);
++        }
++        let made = self.links.made;
++        let Some(unacked) = self.unacked(id) else {
++            return;
++        };
++        unacked.stage = Stage::Written;
++        unacked.checks = 0;
++        // The connection changed under the send, which may have written to
++        // the one that is gone.
++        if unacked.link != made {
++            self.send_unanswered();
++        }
++    }
++
++    /// Whether a send that failed was one of ours by itself. The connection
++    /// dropped again under it, so it waits for the next one.
++    pub(super) fn lost_again(&mut self, id: &str, error: &str) -> bool {
++        let made = self.links.made;
++        let Some(unacked) = self.unacked(id).filter(|unacked| unacked.again > 0) else {
++            return false;
++        };
++        log::warn!("a message was not sent again yet: {error}");
++        unacked.stage = Stage::Lost;
++        unacked.checks = 0;
++        unacked.why = Some(error.to_owned());
++        if unacked.link != made {
++            self.send_unanswered();
++        }
++        true
++    }
++
++    /// A send reported. When it was of a message sent again, the next may go
++    /// (`send_next_again`), once what this one reported is settled.
++    pub(super) fn send_reported(&mut self, id: &str) {
++        if self.links.again.as_deref() == Some(id) {
++            self.links.again = None;
++        }
++    }
++
++    /// A connection was made: nothing written before will be answered.
++    pub(super) fn link_made(&mut self) {
++        self.links.made += 1;
++        self.links.again = None;
++        self.send_unanswered();
++    }
++
++    /// Sends the messages written to an earlier connection again, oldest
++    /// first and one at a time, so they arrive in their order.
++    fn send_unanswered(&mut self) {
++        let made = self.links.made;
++        let mut lost: Vec<(u64, String)> = Vec::new();
++        self.awaiting_ack.retain(|id, awaiting| {
++            let AwaitingAck::Message(unacked) = awaiting else {
++                return true;
++            };
++            if unacked.link == made {
++                return true;
++            }
++            match unacked.stage {
++                Stage::Going => true,
++                Stage::Written | Stage::Lost => {
++                    lost.push((unacked.place, id.clone()));
++                    true
++                }
++                // No time for it follows any more.
++                Stage::Accepted | Stage::Refused => false,
++            }
++        });
++        lost.sort_unstable();
++        if !lost.is_empty() {
++            log::info!("sending {} unanswered messages again", lost.len());
++        }
++        self.links.queue = lost.into_iter().map(|(_, id)| id).collect();
++        self.send_next_again();
++    }
++
++    /// Sends the next message in line again, unless one is still going, and
++    /// if it still is to be sent: each is looked at when its turn comes, since
++    /// it may have been answered or deleted while it waited.
++    pub(super) fn send_next_again(&mut self) {
++        if self.links.again.is_some() || self.links.queue.is_empty() {
++            return;
++        }
++        let Some(client) = self.client.clone() else {
++            // The next connection makes the line anew.
++            return;
++        };
++        while let Some(id) = self.links.queue.pop_front() {
++            let Some(unacked) = self.unacked(&id).cloned() else {
++                continue;
++            };
++            if !matches!(unacked.stage, Stage::Written | Stage::Lost) {
++                continue;
++            }
++            let chat = self.canonical_str(&unacked.chat);
++            let row = self.archive.message(&chat, &id).ok().flatten();
++            let Some(row) = row.filter(|row| row.status == Delivery::Pending) else {
++                // A receipt showed it arrived, or it is gone.
++                self.awaiting_ack.remove(&id);
++                continue;
++            };
++            // Deleted here while it waited: it is not sent once more.
++            if self.removal_requested(&chat, &id)
++                || self.removed_from_chat(&chat, &id, row.timestamp)
++            {
++                self.settle_unsent(&chat, &id);
++                continue;
++            }
++            // Deleted for everyone: there is nothing left to send.
++            if matches!(row.content, Content::Revoked) {
++                self.awaiting_ack.remove(&id);
++                self.accepted(&chat, &id);
++                continue;
++            }
++            let stored = (unacked.again < SENDS_AGAIN)
++                .then(|| Some((Self::jid_of(&chat)?, self.stored_send(&chat, &id)?)))
++                .flatten()
++                .filter(|_| matches!(self.archive.send_again(&chat, &id), Ok(true)));
++            let Some((jid, (message, expiration))) = stored else {
++                self.give_up(&chat, &id, None);
++                continue;
++            };
++            let made = self.links.made;
++            if let Some(unacked) = self.unacked(&id) {
++                unacked.chat = chat.clone();
++                unacked.stage = Stage::Going;
++                unacked.link = made;
++                unacked.again += 1;
++                unacked.checks = 0;
++            }
++            self.links.again = Some(id.clone());
++            tokio::spawn(send_outgoing(
++                client,
++                self.commands.clone(),
++                chat,
++                jid,
++                id,
++                message,
++                expiration,
++                None,
++            ));
++            return;
++        }
++    }
++
++    /// Shows a message that could not be sent again as not sent.
++    fn give_up(&mut self, chat: &str, id: &str, why: Option<&str>) {
++        self.awaiting_ack.remove(id);
++        self.not_sent(chat, id);
++        let reason = match why {
++            Some(why) => failure_text(self.locale, why),
++            None => crate::i18n::gettext(
++                self.locale,
++                "The connection dropped before WhatsApp received it",
++            )
++            .into_owned(),
++        };
++        self.say_not_sent(&reason);
++    }
++
++    /// Counts a check for the messages written to the connection in use, and
++    /// gives those it has long carried their tick.
++    pub(super) fn check_unanswered(&mut self, now: Instant) {
++        if !matches!(self.status, LinkStatus::Connected)
++            || self
++                .links
++                .checked
++                .is_some_and(|last| now.saturating_duration_since(last) < CHECK_GAP)
++        {
++            return;
++        }
++        self.links.checked = Some(now);
++        let made = self.links.made;
++        let mut due = Vec::new();
++        for (id, awaiting) in &mut self.awaiting_ack {
++            // One of an earlier connection waits in line to be sent again.
++            if let AwaitingAck::Message(unacked) = awaiting
++                && unacked.stage != Stage::Going
++                && unacked.link == made
++            {
++                unacked.checks += 1;
++                let patience = match unacked.stage {
++                    Stage::Lost => LOST_PATIENCE,
++                    _ => PATIENCE,
++                };
++                if unacked.checks >= patience {
++                    due.push((id.clone(), unacked.clone()));
++                }
++            }
++        }
++        for (id, unacked) in due {
++            self.awaiting_ack.remove(&id);
++            let chat = self.canonical_str(&unacked.chat);
++            if self.own_status(&chat, &id) != Some(Delivery::Pending) {
++                continue;
++            }
++            match unacked.stage {
++                Stage::Written => {
++                    log::warn!("WhatsApp never answered a message; counting it as sent");
++                    self.accepted(&chat, &id);
++                }
++                Stage::Lost => self.give_up(&chat, &id, unacked.why.as_deref()),
++                _ => {}
++            }
++        }
++    }
++
++    /// Whether a message of ours is on its way over a working connection, or
++    /// about to be: a voice message is not in its chat until it is encoded.
++    fn awaits_answers(&self) -> bool {
++        matches!(self.status, LinkStatus::Connected)
++            && (Arc::strong_count(&self.send_holds) > 1
++                || self.awaiting_ack.values().any(|awaiting| {
++                    matches!(awaiting, AwaitingAck::Message(unacked)
++                        if matches!(unacked.stage, Stage::Going | Stage::Written))
++                }))
++    }
++
++    /// Takes in the answers to what was sent just before quitting, for a
++    /// moment: a message whose answer is missed shows as not sent at the next
++    /// start.
++    pub(super) async fn finish_sends(
++        &mut self,
++        inbox: &mut mpsc::UnboundedReceiver<Command>,
++        events: &mut mpsc::UnboundedReceiver<RuntimeEvent>,
++    ) {
++        let deadline = tokio::time::Instant::now() + QUIT_PATIENCE;
++        while self.awaits_answers() {
++            tokio::select! {
++                biased;
++                () = tokio::time::sleep_until(deadline) => break,
++                command = inbox.recv() => match command {
++                    // Only what a send says of itself: the window is gone.
++                    Some(
++                        command @ (Command::Sent { .. }
++                        | Command::Outbound { .. }
++                        | Command::GroupRecipients { .. }),
++                    ) => self.handle_command(command).await,
++                    Some(_) => {}
++                    None => break,
++                },
++                event = events.recv() => match event {
++                    Some(event) => self.runtime_events(event, events).await,
++                    None => break,
++                },
++            }
++        }
++    }
++}
++
++/// Why the server refused a message, from the code in its answer.
++fn refusal(locale: crate::i18n::Locale, code: &str) -> String {
++    match code {
++        "420" => crate::i18n::gettext(locale, "WhatsApp does not let you write in this group")
++            .into_owned(),
++        "475" => crate::i18n::gettext(
++            locale,
++            "You reached WhatsApp's monthly limit for messages to new people",
++        )
++        .into_owned(),
++        code => {
++            crate::i18n::gettext(locale, "WhatsApp refused it ({code})").replace("{code}", code)
++        }
++    }
++}
++
++#[cfg(test)]
++pub(super) mod tests {
++    use super::super::receipt_tests::{PEER, worker};
++    use super::super::tests::offline_client;
++    use super::*;
++
++    /// The server's answer to a message of ours.
++    pub(in super::super) fn answer(
++        id: &str,
++        at: Option<i64>,
++        error: Option<&str>,
++    ) -> wa_events::ServerAck {
++        wa_events::ServerAck::builder()
++            .id(id.to_owned())
++            .class("message".to_owned())
++            .maybe_timestamp(at.and_then(whatsapp_rust::wacore::time::from_secs))
++            .maybe_error(error.map(str::to_owned))
++            .build()
++    }
++
++    fn file(worker: &mut Worker, id: &str) {
++        let message = outgoing_text(id.to_owned(), None, &[]);
++        let row = Message {
++            id: id.to_owned(),
++            chat: PEER.into(),
++            sender: "me@s.whatsapp.net".into(),
++            sender_name: None,
++            from_me: true,
++            timestamp: 100,
++            content: Content::text(id),
++            status: Delivery::Pending,
++            delivered_at: None,
++            read_at: None,
++            quoted: None,
++            reactions: Vec::new(),
++            history_order: None,
++            edited: false,
++            mentions: Vec::new(),
++            forwarded: false,
++            thumbnail: None,
++        };
++        assert!(worker.store_message(row, Some(message.encode_to_vec()), None));
++    }
++
++    async fn report(worker: &mut Worker, id: &str, error: Option<&str>) {
++        worker
++            .handle_command(Command::Sent {
++                chat: PEER.into(),
++                id: id.to_owned(),
++                error: error.map(str::to_owned),
++            })
++            .await;
++    }
++
++    fn status(worker: &Worker, id: &str) -> Delivery {
++        worker.own_status(PEER, id).expect("filed")
++    }
++
++    fn told(events: &std::sync::mpsc::Receiver<Event>) -> Vec<String> {
++        events
++            .try_iter()
++            .filter_map(|event| match event {
++                Event::Error(error) => Some(error),
++                _ => None,
++            })
++            .collect()
++    }
++
++    #[tokio::test]
++    async fn the_tick_waits_for_the_server() {
++        for timed in [true, false] {
++            let (mut worker, events, _inbox, _wa) = worker();
++            file(&mut worker, "m");
++            report(&mut worker, "m", None).await;
++            assert_eq!(status(&worker, "m"), Delivery::Pending);
++            assert!(worker.archive.sends_running().unwrap());
++            while events.try_recv().is_ok() {}
++            // Ours and the server's clock agree: only the tick is new.
++            worker.server_ack(&answer("m", timed.then_some(100), None));
++            assert_eq!(status(&worker, "m"), Delivery::Sent);
++            assert!(!worker.archive.sends_running().unwrap());
++            let shown: Vec<Event> = events.try_iter().collect();
++            assert!(
++                shown
++                    .iter()
++                    .any(|event| matches!(event, Event::MessageUpdated(_)))
++            );
++            assert!(
++                shown
++                    .iter()
++                    .any(|event| matches!(event, Event::ChatUpdated(_)))
++            );
++            // A refusal that follows is of a copy sent for one device.
++            worker.server_ack(&answer("m", Some(120), Some("479")));
++            assert_eq!(status(&worker, "m"), Delivery::Sent);
++            assert!(told(&events).is_empty());
++        }
++    }
++
++    #[tokio::test]
++    async fn a_refused_message_is_not_sent() {
++        let directory = tempfile::tempdir().unwrap();
++        for reported_first in [true, false] {
++            for (code, reason) in [("463", "(463)"), ("420", "this group"), ("475", "monthly")] {
++                let (mut worker, events, _inbox, _wa) = worker();
++                worker.client = Some(offline_client(&directory).await);
++                file(&mut worker, "m");
++                if reported_first {
++                    report(&mut worker, "m", None).await;
++                }
++                worker.server_ack(&answer("m", Some(120), Some(code)));
++                if !reported_first {
++                    report(&mut worker, "m", None).await;
++                }
++                assert_eq!(status(&worker, "m"), Delivery::Failed);
++                assert!(!worker.archive.sends_running().unwrap());
++                let told = told(&events);
++                assert!(
++                    matches!(told.as_slice(), [only] if only.contains(reason)),
++                    "{told:?}"
++                );
++                // It is not sent again by itself, but Retry can send it.
++                worker.link_made();
++                assert_eq!(worker.links.again, None);
++                assert_eq!(status(&worker, "m"), Delivery::Failed);
++                assert!(worker.archive.retry_send(PEER, "m").unwrap());
++            }
++        }
++    }
++
++    #[tokio::test]
++    async fn what_a_lost_connection_carried_is_sent_again_in_order() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, mut inbox, _wa) = worker();
++        worker.client = Some(offline_client(&directory).await);
++        worker.link_made();
++        for id in ["c", "a", "b", "acked", "read", "gone", "going"] {
++            file(&mut worker, id);
++            if id != "going" {
++                report(&mut worker, id, None).await;
++            }
++        }
++        worker.server_ack(&answer("acked", Some(100), None));
++        worker
++            .archive
++            .set_status(PEER, "read", Delivery::Read, 101)
++            .unwrap();
++        worker.archive.delete_message(PEER, "gone").unwrap();
++        while events.try_recv().is_ok() {}
++        // A new session after the old one stopped, as with a changed proxy.
++        worker.stop_bot().await;
++        worker.client = Some(offline_client(&directory).await);
++        worker.link_made();
++        for id in ["c", "a", "b"] {
++            assert_eq!(status(&worker, id), Delivery::Pending);
++        }
++        // Each goes once the one before it reported. This client is offline,
++        // so they are all lost again, and wait for the next connection.
++        let mut sent = Vec::new();
++        while let Some(going) = worker.links.again.clone() {
++            let command = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
++                .await
++                .expect("in time")
++                .expect("open");
++            if let Command::Sent { id, error, .. } = &command {
++                assert_eq!(id, &going);
++                assert!(error.is_some());
++                sent.push(id.clone());
++            }
++            worker.handle_command(command).await;
++        }
++        assert_eq!(sent, ["c", "a", "b"]);
++        for id in ["c", "a", "b"] {
++            assert_eq!(status(&worker, id), Delivery::Pending);
++            assert_eq!(worker.unacked(id).unwrap().stage, Stage::Lost);
++        }
++        assert_eq!(status(&worker, "acked"), Delivery::Sent);
++        assert_eq!(status(&worker, "read"), Delivery::Read);
++        assert_eq!(status(&worker, "going"), Delivery::Pending);
++        assert!(told(&events).is_empty());
++        // The one still going when the connection changed may have been
++        // written to the one that is gone.
++        report(&mut worker, "going", None).await;
++        assert_eq!(worker.unacked("going").unwrap().again, 1);
++        assert_eq!(status(&worker, "going"), Delivery::Pending);
++    }
++
++    #[tokio::test]
++    async fn a_message_that_ends_every_connection_is_given_up() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, _inbox, _wa) = worker();
++        worker.client = Some(offline_client(&directory).await);
++        worker.link_made();
++        file(&mut worker, "m");
++        report(&mut worker, "m", None).await;
++        for turn in 0..SENDS_AGAIN {
++            worker.link_made();
++            assert_eq!(status(&worker, "m"), Delivery::Pending);
++            // Written, or cut off as the connection dropped again.
++            let error = (turn % 2 == 1).then_some("not connected");
++            report(&mut worker, "m", error).await;
++        }
++        assert!(told(&events).is_empty());
++        worker.link_made();
++        assert_eq!(status(&worker, "m"), Delivery::Failed);
++        assert_eq!(told(&events).len(), 1);
++        assert!(!worker.archive.sends_running().unwrap());
++        // One that fails the first time says so at once.
++        file(&mut worker, "first");
++        report(&mut worker, "first", Some("not connected")).await;
++        assert_eq!(status(&worker, "first"), Delivery::Failed);
++        assert_eq!(told(&events).len(), 1);
++    }
++
++    /// Deleted here, or for everyone, while it waited for an answer that the
++    /// connection took with it.
++    #[tokio::test]
++    async fn a_deleted_message_is_not_sent_again() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, _inbox, _wa) = worker();
++        worker.client = Some(offline_client(&directory).await);
++        worker.me_pn = Some("15550009999@s.whatsapp.net".into());
++        worker.link_made();
++        for id in ["queued", "revoked", "cleared"] {
++            file(&mut worker, id);
++            report(&mut worker, id, None).await;
++        }
++        let account = worker.me_pn.clone().unwrap();
++        worker
++            .archive
++            .queue_message_removal(&account, PEER, "queued")
++            .unwrap();
++        worker
++            .archive
++            .set_content(PEER, "revoked", &Content::Revoked, false)
++            .unwrap();
++        worker.archive.delete_message(PEER, "cleared").unwrap();
++        while events.try_recv().is_ok() {}
++        worker.link_made();
++        assert_eq!(worker.links.again, None, "none is sent");
++        assert!(worker.awaiting_ack.is_empty());
++        assert!(!worker.archive.sends_running().unwrap());
++        assert!(told(&events).is_empty());
++    }
++
++    /// Two sends were going when the connection changed: each goes again once
++    /// its first report is in, and the second waits for the first.
++    #[tokio::test]
++    async fn messages_going_as_the_connection_changes_keep_their_order() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, _events, _inbox, _wa) = worker();
++        worker.client = Some(offline_client(&directory).await);
++        worker.link_made();
++        for id in ["first", "second"] {
++            file(&mut worker, id);
++        }
++        worker.link_made();
++        assert_eq!(worker.links.again, None, "both are still going");
++        report(&mut worker, "first", None).await;
++        assert_eq!(worker.links.again.as_deref(), Some("first"));
++        report(&mut worker, "second", None).await;
++        assert_eq!(worker.links.again.as_deref(), Some("first"));
++        assert_eq!(worker.links.queue, ["second"]);
++        report(&mut worker, "first", None).await;
++        assert_eq!(worker.links.again.as_deref(), Some("second"));
++        report(&mut worker, "second", None).await;
++        assert_eq!(worker.links.again, None);
++        for id in ["first", "second"] {
++            let unacked = worker.unacked(id).unwrap();
++            assert_eq!((unacked.again, unacked.stage), (1, Stage::Written));
++        }
++    }
++
++    /// Deleted or answered before its send reported: nothing stays behind.
++    #[tokio::test]
++    async fn a_late_report_leaves_nothing_waiting() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        for id in ["deleted", "arrived"] {
++            file(&mut worker, id);
++        }
++        worker.archive.delete_message(PEER, "deleted").unwrap();
++        worker
++            .archive
++            .set_status(PEER, "arrived", Delivery::Delivered, 101)
++            .unwrap();
++        for id in ["deleted", "arrived"] {
++            report(&mut worker, id, None).await;
++        }
++        assert!(worker.unacked("deleted").is_none());
++        worker.link_made();
++        assert!(worker.awaiting_ack.is_empty());
++        assert_eq!(status(&worker, "arrived"), Delivery::Delivered);
++    }
++
++    /// Sending it again failed though the connection holds: it is given up
++    /// with the reason, not counted as sent.
++    #[tokio::test]
++    async fn a_message_that_cannot_be_sent_again_says_why() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, events, _inbox, _wa) = worker();
++        worker.client = Some(offline_client(&directory).await);
++        worker.status = LinkStatus::Connected;
++        worker.link_made();
++        file(&mut worker, "m");
++        report(&mut worker, "m", None).await;
++        worker.link_made();
++        report(&mut worker, "m", Some("synthetic reason")).await;
++        let mut at = Instant::now();
++        for _ in 0..LOST_PATIENCE {
++            assert_eq!(status(&worker, "m"), Delivery::Pending);
++            assert!(told(&events).is_empty());
++            at += Duration::from_secs(5);
++            worker.check_unanswered(at);
++        }
++        assert_eq!(status(&worker, "m"), Delivery::Failed);
++        let told = told(&events);
++        assert!(
++            matches!(told.as_slice(), [only] if only.contains("synthetic reason")),
++            "{told:?}"
++        );
++    }
++
++    #[tokio::test]
++    async fn quitting_takes_in_the_answers_on_their_way() {
++        let (mut worker, _events, mut inbox, mut wa) = worker();
++        worker.status = LinkStatus::Connected;
++        // Nothing is waited for when nothing is on its way.
++        let start = Instant::now();
++        worker.finish_sends(&mut inbox, &mut wa).await;
++        assert!(start.elapsed() < Duration::from_secs(1));
++
++        file(&mut worker, "m");
++        let commands = worker.commands.clone();
++        let answers = worker.wa_sender.clone();
++        let session = worker.account_session;
++        let sent = Command::Sent {
++            chat: PEER.into(),
++            id: "m".into(),
++            error: None,
++        };
++        tokio::spawn(async move {
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            commands.send(sent).unwrap();
++            tokio::time::sleep(Duration::from_millis(50)).await;
++            let answer = wa_events::Event::ServerAck(answer("m", Some(100), None));
++            answers
++                .send(RuntimeEvent::WhatsApp {
++                    session,
++                    event: Arc::new(answer),
++                })
++                .unwrap();
++        });
++        worker.finish_sends(&mut inbox, &mut wa).await;
++        assert_eq!(status(&worker, "m"), Delivery::Sent);
++        assert!(start.elapsed() < Duration::from_millis(1900));
++
++        // A voice message still being encoded is waited for too.
++        let hold = worker.hold();
++        assert!(worker.awaits_answers());
++        drop(hold);
++        assert!(!worker.awaits_answers());
++
++        // One that is never answered holds quitting up for a moment only.
++        file(&mut worker, "silent");
++        let start = Instant::now();
++        worker.finish_sends(&mut inbox, &mut wa).await;
++        assert!(start.elapsed() < QUIT_PATIENCE * 2);
++        assert_eq!(status(&worker, "silent"), Delivery::Pending);
++    }
++
++    #[tokio::test]
++    async fn a_message_a_working_connection_carried_long_ago_was_sent() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        worker.link_made();
++        for id in ["written", "going"] {
++            file(&mut worker, id);
++        }
++        report(&mut worker, "written", None).await;
++        let start = Instant::now();
++        let mut at = start;
++        // Checks while the connection is down, or catching up, do not count.
++        worker.status = LinkStatus::Connecting;
++        for _ in 0..PATIENCE {
++            at += Duration::from_secs(5);
++            worker.check_unanswered(at);
++        }
++        worker.status = LinkStatus::Connected;
++        for _ in 0..PATIENCE {
++            worker.check_unanswered(at);
++        }
++        assert_eq!(status(&worker, "written"), Delivery::Pending);
++        for _ in 1..PATIENCE {
++            assert_eq!(status(&worker, "written"), Delivery::Pending);
++            at += Duration::from_secs(5);
++            worker.check_unanswered(at);
++        }
++        assert_eq!(status(&worker, "written"), Delivery::Sent);
++        assert_eq!(status(&worker, "going"), Delivery::Pending);
++        assert!(worker.unacked("written").is_none());
++    }
++
++    #[tokio::test]
++    async fn the_answer_finds_a_message_whose_chat_moved() {
++        let (mut worker, _events, _inbox, _wa) = worker();
++        file(&mut worker, "m");
++        let lid = "167650256810092@lid";
++        if let Some(unacked) = worker.unacked("m") {
++            unacked.chat = lid.into();
++        }
++        worker.lid_to_pn.insert(
++            "167650256810092".into(),
++            PEER.split('@').next().unwrap().into(),
++        );
++        worker.server_ack(&answer("m", Some(90), None));
++        assert_eq!(status(&worker, "m"), Delivery::Sent);
++    }
++}
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index 4536c7e..ace55bf 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -9500,7 +9500,10 @@ fn context_menu(
+         ));
+     }
+     let age = view.now - message.timestamp;
+-    let editable = message.from_me && message.content.editable_text().is_some();
++    // ZapFastX: not before it was sent. It is sent again as it was filed,
++    // and the change would not follow it.
++    let editable =
++        message.from_me && message.known_to_phone() && message.content.editable_text().is_some();
+     let can_edit = editable && age <= crate::app::EDIT_WINDOW.as_secs() as i64;
+     let can_revoke = revoke_blocker(message, view.now, view.chat.can_manage_group()).is_none();
+     if can_edit
+@@ -9933,7 +9936,7 @@ pub(crate) fn revoke_blocker(
+         Some(RevokeBlocker::NotOurs)
+     } else if matches!(message.content, Content::Revoked) {
+         Some(RevokeBlocker::Deleted)
+-    } else if message.unsent_media() {
++    } else if message.unsent_media() || message.from_me && message.status == Delivery::Pending {
+         Some(RevokeBlocker::Unsent)
+     } else if now - message.timestamp > crate::app::REVOKE_WINDOW.as_secs() as i64 {
+         Some(RevokeBlocker::TooOld)
+@@ -15084,6 +15087,13 @@ mod tests {
+         let window = crate::app::REVOKE_WINDOW.as_secs() as i64;
+         let ours = message(Content::text("Synthetic message"));
+         assert_eq!(revoke_blocker(&ours, window, false), None, "at the limit");
++        // ZapFastX: nor while it is on its way.
++        let mut going = ours.clone();
++        going.status = Delivery::Pending;
++        assert_eq!(
++            revoke_blocker(&going, 0, false),
++            Some(RevokeBlocker::Unsent)
++        );
+         assert_eq!(
+             revoke_blocker(&ours, window + 1, false),
+             Some(RevokeBlocker::TooOld)

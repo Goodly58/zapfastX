@@ -1,8 +1,8 @@
 diff --git a/src/app.rs b/src/app.rs
-index 98cec32b..f93d0731 100644
+index ab2bcc3..0e02f86 100644
 --- a/src/app.rs
 +++ b/src/app.rs
-@@ -7132,6 +7132,7 @@ impl App {
+@@ -8271,6 +8271,7 @@ impl App {
              known.unread_mention = None;
          }
          // Clear local unread state regardless of receipt settings.
@@ -10,7 +10,7 @@ index 98cec32b..f93d0731 100644
          self.backend.send(Command::MarkRead {
              chat: chat.to_owned(),
              receipts: self.account().settings.send_read_receipts,
-@@ -13090,6 +13091,9 @@ impl App {
+@@ -14760,6 +14761,9 @@ impl App {
              ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
          }
          self.settle_pending_reply();
@@ -21,10 +21,10 @@ index 98cec32b..f93d0731 100644
              .lock()
              .unwrap_or_else(|p| p.into_inner())
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index 109293a2..229b4cc0 100644
+index b149e98..36e7581 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -6219,9 +6219,10 @@ impl Worker {
+@@ -6645,9 +6645,10 @@ impl Worker {
                  Some(Type::REVOKE) => {
                      let old = self.archive.message(&chat, &target).ok().flatten();
                      // Patched build: keep what others delete for everyone.
@@ -36,7 +36,7 @@ index 109293a2..229b4cc0 100644
                          self.emit_message(&chat, &target);
                          return;
                      }
-@@ -11805,6 +11806,16 @@ impl Worker {
+@@ -12523,6 +12524,16 @@ impl Worker {
          if row.unread == 0 && !row.marked_unread {
              return;
          }
@@ -53,7 +53,7 @@ index 109293a2..229b4cc0 100644
          let _ = self.archive.queue_read_sync(&chat);
          self.pump_read_sync();
          self.send_read_receipts(chat, ids, receipts);
-@@ -27915,6 +27926,29 @@ mod receipt_tests {
+@@ -31114,6 +31125,29 @@ mod receipt_tests {
          );
      }
  
@@ -85,7 +85,7 @@ index 109293a2..229b4cc0 100644
          let (mut worker, _events, _inbox, _wa) = worker();
 diff --git a/src/group_reads.rs b/src/group_reads.rs
 new file mode 100644
-index 00000000..2ed3d651
+index 0000000..2ed3d65
 --- /dev/null
 +++ b/src/group_reads.rs
 @@ -0,0 +1,18 @@
@@ -108,7 +108,7 @@ index 00000000..2ed3d651
 +    SYNC.load(Ordering::Relaxed)
 +}
 diff --git a/src/kept_revokes.rs b/src/kept_revokes.rs
-index c37a9aec..8b409807 100644
+index c37a9ae..8b40980 100644
 --- a/src/kept_revokes.rs
 +++ b/src/kept_revokes.rs
 @@ -5,13 +5,22 @@
@@ -244,10 +244,10 @@ index c37a9aec..8b409807 100644
          Content::Image { media, .. }
          | Content::Audio {
 diff --git a/src/lib.rs b/src/lib.rs
-index e875ebe8..d134b4f4 100644
+index 35d830e..01eedb5 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -29,6 +29,7 @@ pub mod diagnostics;
+@@ -31,6 +31,7 @@ pub mod downloaded;
  pub mod emoji;
  pub mod geo;
  pub mod group_admin;
@@ -256,10 +256,10 @@ index e875ebe8..d134b4f4 100644
  pub mod image_cache;
  pub mod image_preview;
 diff --git a/src/settings.rs b/src/settings.rs
-index af35eee3..7753d932 100644
+index 408d020..95cd413 100644
 --- a/src/settings.rs
 +++ b/src/settings.rs
-@@ -520,6 +520,11 @@ pub struct Settings {
+@@ -541,6 +541,11 @@ pub struct Settings {
      pub auto_download: bool,
      /// Show the default doodle wallpaper behind conversations.
      pub show_wallpaper: bool,
@@ -271,7 +271,7 @@ index af35eee3..7753d932 100644
      /// Colour selected in the wallpaper picker.
      pub wallpaper_color: WallpaperColor,
      /// Colour selected for the dark wallpaper picker.
-@@ -756,6 +761,8 @@ impl Default for Settings {
+@@ -784,6 +789,8 @@ impl Default for Settings {
              send_typing: true,
              auto_download: true,
              show_wallpaper: true,
@@ -281,10 +281,10 @@ index af35eee3..7753d932 100644
              dark_wallpaper_color: WallpaperColor::Theme,
              wallpaper_image: None,
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index b9ce9a79..94b33bd7 100644
+index c766f1d..20a7c6f 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -5693,6 +5693,15 @@ fn bubble(
+@@ -6055,6 +6055,15 @@ fn bubble(
          if view.screen_privacy.hides(what, response.hovered()) {
              widgets::privacy_cover(ui, response.rect, view.palette.surface_hover, 10.0);
          }
@@ -301,10 +301,10 @@ index b9ce9a79..94b33bd7 100644
      response
  }
 diff --git a/src/ui/settings.rs b/src/ui/settings.rs
-index b0642d27..cbbc8a71 100644
+index e2939d8..16632f1 100644
 --- a/src/ui/settings.rs
 +++ b/src/ui/settings.rs
-@@ -463,6 +463,14 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -534,6 +534,14 @@ fn sections(app: &App) -> Vec<Section> {
      }
  
      let mut chats = Section::new(translated(locale, "Chats"));
@@ -319,7 +319,7 @@ index b0642d27..cbbc8a71 100644
      chats.toggle(
          translated(locale, "Enter sends"),
          keyed(translated(locale, "When off, Ctrl+Enter sends.")),
-@@ -640,6 +648,14 @@ fn sections(app: &App) -> Vec<Section> {
+@@ -715,6 +723,14 @@ fn sections(app: &App) -> Vec<Section> {
          receipts_note,
          |settings| &mut settings.send_read_receipts,
      );

@@ -1,8 +1,8 @@
 diff --git a/src/updates.rs b/src/updates.rs
-index 428e6e89..c321ab07 100644
+index 95a7c86..7d4c8c2 100644
 --- a/src/updates.rs
 +++ b/src/updates.rs
-@@ -22,12 +22,12 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
+@@ -36,12 +36,12 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
          executable_names: &[],
          legacy_bundle_names: &["FastsApp.app"],
      },

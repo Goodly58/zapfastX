@@ -1,5 +1,5 @@
 diff --git a/src/archive.rs b/src/archive.rs
-index 1ce4cb91..313c7c01 100644
+index 68e6e51..39a656f 100644
 --- a/src/archive.rs
 +++ b/src/archive.rs
 @@ -13,6 +13,8 @@ use crate::model::{
@@ -11,7 +11,7 @@ index 1ce4cb91..313c7c01 100644
  mod broadcast_lists;
  pub use broadcast_lists::Adopted;
  mod calls;
-@@ -677,6 +679,8 @@ impl Archive {
+@@ -737,6 +739,8 @@ impl Archive {
              let _ = self
                  .connection
                  .execute_batch("ROLLBACK TO outer_batch; RELEASE outer_batch");
@@ -22,7 +22,7 @@ index 1ce4cb91..313c7c01 100644
          Ok(())
 diff --git a/src/archive/arrivals.rs b/src/archive/arrivals.rs
 new file mode 100644
-index 00000000..0f569a5c
+index 0000000..0f569a5
 --- /dev/null
 +++ b/src/archive/arrivals.rs
 @@ -0,0 +1,297 @@
@@ -324,7 +324,7 @@ index 00000000..0f569a5c
 +    }
 +}
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index c5eaee1e..b71eef22 100644
+index a833898..709e0b9 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
 @@ -39,6 +39,7 @@ use whatsapp_rust::waproto::protobuf::Message as _;
@@ -335,10 +335,10 @@ index c5eaee1e..b71eef22 100644
  mod blocking;
  mod bot_names;
  mod bot_replies;
-@@ -1276,6 +1277,20 @@ pub async fn run(
-             }
-         }
-     };
+@@ -1358,6 +1359,20 @@ pub async fn run(
+     // releases before these copies, are copied off this path.
+     crate::sounds::tidy_chat_sounds(&archive, &dirs.state);
+     let _ = commands.send(Command::AdoptChatSounds);
 +    // Patched build: incoming messages are kept until filed. See `arrivals`.
 +    let kept = {
 +        let path = dirs.archive_db();
@@ -356,7 +356,7 @@ index c5eaee1e..b71eef22 100644
      // Commands sent while the archive opened stay queued in their order, but the devices picked in
      // Settings apply before the link starts: a call can ring before the queue is read.
      let mut early: VecDeque<Command> = std::iter::from_fn(|| inbox.try_recv().ok()).collect();
-@@ -1502,9 +1517,12 @@ pub async fn run(
+@@ -1594,9 +1609,12 @@ pub async fn run(
          early: Default::default(),
          link_watch: Default::default(),
          heartbeat,
@@ -369,7 +369,7 @@ index c5eaee1e..b71eef22 100644
      crate::kept_revokes::load(&worker.archive);
      crate::group_mentions::load(&worker.archive);
      crate::kept_edits::load(&worker.archive);
-@@ -1652,6 +1670,8 @@ pub async fn run(
+@@ -1745,6 +1763,8 @@ pub async fn run(
                  worker.pump_poll_votes();
                  worker.pump_poll_history();
                  worker.pump_prefetch();
@@ -378,9 +378,9 @@ index c5eaee1e..b71eef22 100644
                  worker.expire_timer_acks();
                  worker.prune_waiting_receipts();
                  worker.reconcile_call().await;
-@@ -1688,7 +1708,9 @@ impl Worker {
+@@ -1782,7 +1802,9 @@ impl Worker {
              };
-             self.runtime_event(event).await;
+             self.runtime_event_in_batch(event, &mut batched).await;
          }
 -        self.close_batch(batched);
 +        let committed = self.close_batch_committed(batched);
@@ -388,8 +388,8 @@ index c5eaee1e..b71eef22 100644
 +        self.arrivals_committed(committed);
      }
  
-     /// Handles one event from the protocol runtime.
-@@ -1702,6 +1724,10 @@ impl Worker {
+     async fn runtime_event_in_batch(&mut self, event: RuntimeEvent, batched: &mut bool) {
+@@ -1814,6 +1836,10 @@ impl Worker {
              .into(),
              _ => std::borrow::Cow::Borrowed("handling a runtime event"),
          });
@@ -400,7 +400,7 @@ index c5eaee1e..b71eef22 100644
          match event {
              RuntimeEvent::WhatsApp { session, event } => {
                  self.whatsapp_event(session, event).await;
-@@ -1884,6 +1910,8 @@ fn privacy_backoff(attempts: u32) -> Duration {
+@@ -1996,6 +2022,8 @@ fn privacy_backoff(attempts: u32) -> Duration {
  
  struct UiEvents {
      sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -409,7 +409,7 @@ index c5eaee1e..b71eef22 100644
      generation: u64,
      /// The account session this connection belongs to: its events reach the
      /// worker only while that session is still the worker's.
-@@ -1892,6 +1920,10 @@ struct UiEvents {
+@@ -2004,6 +2032,10 @@ struct UiEvents {
  
  impl wa_events::EventHandler for UiEvents {
      fn handle_event(&self, event: Arc<wa_events::Event>) {
@@ -420,7 +420,7 @@ index c5eaee1e..b71eef22 100644
          let event = if matches!(
              event.as_ref(),
              wa_events::Event::DeleteMessageForMeUpdate(_)
-@@ -2044,6 +2076,8 @@ struct Worker {
+@@ -2205,6 +2237,8 @@ struct Worker {
      early: early_events::EarlyEvents,
      /// Notices a link that stays open after a sleep but carries nothing.
      link_watch: link_watch::LinkWatch,
@@ -429,7 +429,7 @@ index c5eaee1e..b71eef22 100644
      /// Patched build: tells the stall guard the loop came round, and what
      /// it handles. See `crate::stall_guard`.
      heartbeat: crate::stall_guard::Heartbeat,
-@@ -3988,6 +4022,7 @@ impl Worker {
+@@ -4252,6 +4286,7 @@ impl Worker {
              )
              .with_event_handler(UiEvents {
                  sender,
@@ -437,7 +437,7 @@ index c5eaee1e..b71eef22 100644
                  generation: self.privacy_generation,
                  session: self.account_session,
              })
-@@ -5668,6 +5703,8 @@ impl Worker {
+@@ -5966,6 +6001,8 @@ impl Worker {
          let _ = self
              .archive
              .set_meta(wasa_recovery::WASA_ROOTS_RECOVERED, "complete");
@@ -446,7 +446,7 @@ index c5eaee1e..b71eef22 100644
          self.lid_to_pn.clear();
          self.contacts.clear();
          self.group_info_requested.clear();
-@@ -24196,6 +24233,7 @@ mod receipt_tests {
+@@ -26838,6 +26875,7 @@ mod receipt_tests {
              early: Default::default(),
              link_watch: Default::default(),
              heartbeat: Default::default(),
@@ -454,7 +454,7 @@ index c5eaee1e..b71eef22 100644
              forward_queue: None,
          };
          worker.archive.set_meta("me_pn", ME).unwrap();
-@@ -30615,6 +30653,7 @@ mod chat_removal_tests {
+@@ -34227,6 +34265,7 @@ mod chat_removal_tests {
          let (sender, mut inbox) = mpsc::unbounded_channel();
          let old = UiEvents {
              sender: sender.clone(),
@@ -462,7 +462,7 @@ index c5eaee1e..b71eef22 100644
              generation: 0,
              session: worker.account_session,
          };
-@@ -30647,6 +30686,7 @@ mod chat_removal_tests {
+@@ -34261,6 +34300,7 @@ mod chat_removal_tests {
          assert_eq!(stored(&worker, CHAT), ["m100", "m200"]);
          let current = UiEvents {
              sender,
@@ -472,7 +472,7 @@ index c5eaee1e..b71eef22 100644
          };
 diff --git a/src/backend/worker/arrivals.rs b/src/backend/worker/arrivals.rs
 new file mode 100644
-index 00000000..fcfbaab3
+index 0000000..fcfbaab
 --- /dev/null
 +++ b/src/backend/worker/arrivals.rs
 @@ -0,0 +1,367 @@

@@ -1,16 +1,16 @@
 diff --git a/src/backend/worker.rs b/src/backend/worker.rs
-index ffb3cfa1..db605c31 100644
+index ea144a4..df60348 100644
 --- a/src/backend/worker.rs
 +++ b/src/backend/worker.rs
-@@ -1491,6 +1491,7 @@ pub async fn run(
+@@ -1583,6 +1583,7 @@ pub async fn run(
      };
      worker.load_state();
      crate::kept_revokes::load(&worker.archive);
 +    crate::kept_edits::load(&worker.archive);
      worker.backfill();
+     worker.backfill_group_invites();
      worker.backfill_wrapped_stickers();
-     worker.backfill_extended_polls();
-@@ -6203,6 +6204,12 @@ impl Worker {
+@@ -6629,6 +6630,12 @@ impl Worker {
                                  content.keep_local_paths(&existing.content);
                                  content.keep_attachment_details(&existing.content);
                              }
@@ -25,7 +25,7 @@ index ffb3cfa1..db605c31 100644
                              .archive
 diff --git a/src/kept_edits.rs b/src/kept_edits.rs
 new file mode 100644
-index 00000000..2b6376a9
+index 0000000..2b6376a
 --- /dev/null
 +++ b/src/kept_edits.rs
 @@ -0,0 +1,86 @@
@@ -116,22 +116,22 @@ index 00000000..2b6376a9
 +        .cloned()
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index f9baef0d..8a8ff7c6 100644
+index 73c39e3..28b2f98 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -33,6 +33,7 @@ pub mod i18n;
- pub mod image_cache;
+@@ -36,6 +36,7 @@ pub mod image_cache;
  pub mod image_preview;
  pub mod ime;
+ pub mod keep_awake;
 +pub mod kept_edits;
  pub mod kept_revokes;
  pub mod lottie;
  #[cfg(target_os = "macos")]
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 78925800..22486041 100644
+index d3d5a06..ef53fae 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -7285,6 +7285,25 @@ fn footer_note(message: &Message) -> Option<&'static str> {
+@@ -7810,6 +7810,26 @@ fn footer_note(message: &Message) -> Option<&'static str> {
      }
  }
  
@@ -139,10 +139,11 @@ index 78925800..22486041 100644
 +/// Each version goes through the bidi layout bubbles use, so right-to-left
 +/// text keeps its word order.
 +fn earlier_versions(ui: &mut egui::Ui, versions: &[String]) {
-+    ui.label(match versions {
++    let heading = match versions {
 +        [_] => "Before the edit:",
 +        _ => "Earlier versions, oldest first:",
-+    });
++    };
++    crate::bidi::label(ui, heading);
 +    let color = ui.visuals().text_color();
 +    for version in versions {
 +        let mut job = egui::text::LayoutJob::single_section(
@@ -150,14 +151,14 @@ index 78925800..22486041 100644
 +            egui::TextFormat::simple(theme::regular(14.0), color),
 +        );
 +        job.wrap.max_width = 360.0;
-+        ui.label(crate::bidi::layout_job(ui, job));
++        crate::bidi::label(ui, crate::bidi::layout_job(ui, job));
 +    }
 +}
 +
  /// Width of the message footer, including the room its marks take.
  fn footer_width(
      ui: &egui::Ui,
-@@ -7633,11 +7652,23 @@ fn footer(
+@@ -8160,11 +8180,27 @@ fn footer(
      }
      if let Some(edited) = edited {
          x -= edited.size().x + 4.0;
@@ -174,7 +175,11 @@ index 78925800..22486041 100644
 +            && let Some(versions) = crate::kept_edits::versions(&message.chat, &message.id)
 +        {
 +            let response = ui
-+                .interact(label, ui.scope_id().with(("edited", &message.id)), Sense::hover())
++                .interact(
++                    label,
++                    ui.scope_id().with(("edited", &message.id)),
++                    Sense::hover(),
++                )
 +                .on_hover_cursor(egui::CursorIcon::Help);
 +            // Opens at once, without the usual tooltip delay.
 +            if response.hovered() {

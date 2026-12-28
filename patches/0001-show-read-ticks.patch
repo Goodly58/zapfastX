@@ -1,8 +1,8 @@
 diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
-index 6e316c6d..e6050b3f 100644
+index e29b406..c01dec0 100644
 --- a/src/ui/conversation.rs
 +++ b/src/ui/conversation.rs
-@@ -7232,23 +7232,15 @@ fn shown_delivery(view: &View<'_>, message: &Message) -> Delivery {
+@@ -7750,23 +7750,15 @@ fn shown_delivery(view: &View<'_>, message: &Message) -> Delivery {
      )
  }
  

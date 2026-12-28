@@ -1,0 +1,4000 @@
+diff --git a/src/app.rs b/src/app.rs
+index 8f4fc5d..18e7ed3 100644
+--- a/src/app.rs
++++ b/src/app.rs
+@@ -312,6 +312,9 @@ pub struct Conversation {
+     /// Only then is reaching its top their ask for older messages: the unread
+     /// divider also leaves the view near the top of a short chat (#1375).
+     pub(crate) reader_moved: bool,
++    /// Patched build: the group's activity lines, oldest first (see
++    /// `crate::group_activity`).
++    pub(crate) group_activity: Vec<crate::group_activity::Line>,
+ }
+ 
+ /// A keyboard scroll the message list eases through, one instant step per
+@@ -5379,6 +5382,13 @@ impl App {
+                 }
+             }
+             Event::StarredList(list) => self.starred = list,
++            // Patched build. A chat that was never opened reads them all when
++            // it is.
++            Event::GroupActivity { chat, lines, whole } => {
++                if let Some(conversation) = self.conversations.get_mut(&chat) {
++                    crate::group_activity::merge(&mut conversation.group_activity, lines, whole);
++                }
++            }
+             Event::Pins { chat, items } => {
+                 // A pin carries the message's own words, so a locked chat
+                 // keeps them off the window until its folder is open, the
+@@ -7281,6 +7291,8 @@ impl App {
+         {
+             let conversation = self.conversations.entry(id.to_owned()).or_default();
+             conversation.messages.retain(kept);
++            // Patched build.
++            conversation.group_activity.retain(|line| line.at > through);
+             let unloaded_starred = kept_starred
+                 && starred.as_ref().is_none_or(|ids| {
+                     ids.is_empty() || ids.iter().any(|star| conversation.message(star).is_none())
+@@ -27214,6 +27226,83 @@ mod tests {
+         assert_eq!(app.search_hits.len(), 1);
+     }
+ 
++    /// Patched build: a group's activity lines come only to a conversation
++    /// that is here, count for nothing in the chat list, and go with what is
++    /// cleared.
++    #[test]
++    fn group_activity_lines_follow_their_conversation() {
++        use crate::group_activity::{Change, Line, Person};
++        let mut app = app();
++        let (backend, events) = Backend::detached();
++        app.backend = backend;
++        let chat = "120363000000000501@g.us";
++        let left = |at: i64| Line {
++            at,
++            by: None,
++            change: Change::Left {
++                people: vec![Person {
++                    id: "2@s.whatsapp.net".into(),
++                    name: None,
++                }],
++            },
++        };
++        let activity = |lines: Vec<Line>, whole| Event::GroupActivity {
++            chat: chat.into(),
++            lines,
++            whole,
++        };
++        let times = |app: &App| -> Vec<i64> {
++            let lines = &app.conversations[chat].group_activity;
++            lines.iter().map(|line| line.at).collect()
++        };
++        app.chats.push(Chat::new(chat.into(), "Group".into()));
++        let row = format!("{:?}", app.chats);
++        events.send(activity(vec![left(100)], false)).unwrap();
++        app.handle_events();
++        assert!(
++            !app.conversations.contains_key(chat),
++            "a chat nobody opened reads its lines when it is"
++        );
++
++        app.conversations
++            .entry(chat.into())
++            .or_default()
++            .merge(vec![message(chat, "m1", 150)], false);
++        app.open_chat = Some(chat.into());
++        events
++            .send(activity(vec![left(100), left(300)], true))
++            .unwrap();
++        events.send(activity(vec![left(200)], false)).unwrap();
++        app.handle_events();
++        assert_eq!(times(&app), [100, 200, 300]);
++        assert_eq!(app.conversations[chat].messages.len(), 1);
++        assert_eq!(format!("{:?}", app.chats), row, "the row is as it was");
++        assert!(app.pending_notifications.is_empty());
++        assert!(app.notifications.shown.is_empty());
++
++        events
++            .send(Event::ChatCleared {
++                chat: chat.into(),
++                through: 200,
++                delete_starred: true,
++                kept_starred: false,
++            })
++            .unwrap();
++        app.handle_events();
++        assert_eq!(times(&app), [300]);
++        // The backend says which of the later ones went with it.
++        events.send(activity(Vec::new(), true)).unwrap();
++        app.handle_events();
++        assert!(times(&app).is_empty());
++        events
++            .send(Event::ChatRemoved { chat: chat.into() })
++            .unwrap();
++        events.send(activity(vec![left(400)], false)).unwrap();
++        app.handle_events();
++        assert!(app.chat(chat).is_none());
++        assert!(!app.conversations.contains_key(chat));
++    }
++
+     #[test]
+     fn clearing_a_chat_keeps_starred_messages_in_the_open_chat() {
+         let mut app = app();
+diff --git a/src/archive.rs b/src/archive.rs
+index 31468b0..e80ff26 100644
+--- a/src/archive.rs
++++ b/src/archive.rs
+@@ -28,6 +28,8 @@ mod envelopes;
+ pub use envelopes::{ScheduledEnvelope, ScheduledKey, UnsupportedRow};
+ mod favorites;
+ pub use favorites::Favorite;
++/// Patched build.
++mod group_activity;
+ mod labels;
+ pub use labels::{DEFAULT_COLOR, LABEL_LIMIT, NAME_LIMIT};
+ mod pins;
+@@ -785,6 +787,8 @@ impl Archive {
+         connection.execute_batch(stars::SCHEMA)?;
+         connection.execute_batch(pins::SCHEMA)?;
+         connection.execute_batch(sending::SCHEMA)?;
++        // Patched build.
++        connection.execute_batch(group_activity::SCHEMA)?;
+         for (table, column, definition) in MIGRATIONS {
+             let exists = connection
+                 .prepare(&format!("PRAGMA table_info({table})"))?
+diff --git a/src/archive/chat_export.rs b/src/archive/chat_export.rs
+index 49446d9..7a07fc6 100644
+--- a/src/archive/chat_export.rs
++++ b/src/archive/chat_export.rs
+@@ -68,6 +68,8 @@ impl Archive {
+         )?;
+         let mut cursor = (i64::MIN, i64::MIN, i64::MIN);
+         let mut counts = Counts::default();
++        // Patched build: the group's activity, between its messages.
++        let mut activity = super::group_activity::Exported::of(self, chat)?;
+         loop {
+             check_cancelled(cancelled)?;
+             ensure!(
+@@ -113,6 +115,7 @@ impl Archive {
+                     name.filter(|name| !name.is_empty())
+                         .unwrap_or_else(|| sender.split('@').next().unwrap_or(&sender).to_owned())
+                 };
++                activity.write_above(&mut transcript, at)?;
+                 let stamp =
+                     jiff::Timestamp::from_second(at)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                 writeln!(
+@@ -162,6 +165,7 @@ impl Archive {
+             }
+             progress(counts);
+         }
++        activity.write_above(&mut transcript, i64::MAX)?;
+         if let Some(mut zip) = zip.take() {
+             transcript.as_file_mut().seek(SeekFrom::Start(0))?;
+             zip.start_file(
+diff --git a/src/archive/group_activity.rs b/src/archive/group_activity.rs
+new file mode 100644
+index 0000000..d361c1a
+--- /dev/null
++++ b/src/archive/group_activity.rs
+@@ -0,0 +1,624 @@
++//! Patched build: the group activity lines of `crate::group_activity`, in a
++//! table of their own.
++//!
++//! No query of messages can pick one up, now or after an upstream change,
++//! and a build without this patch never looks here, so going back to one
++//! shows nothing of them. The triggers take a chat's lines away with the
++//! chat, or up to where it was cleared, whichever statement does it; they
++//! live in the file, so they hold while such a build runs too. A clear can
++//! reach further into the lines than into the messages, which
++//! `group_activity_cleared` remembers.
++
++use std::io::Write;
++
++use rusqlite::{OptionalExtension as _, params};
++
++use super::{Archive, Batch, Result};
++use crate::group_activity::{Line, folded, plain, said};
++
++pub const SCHEMA: &str = "
++CREATE TABLE IF NOT EXISTS group_activity (
++    chat TEXT NOT NULL,
++    id TEXT NOT NULL,
++    timestamp INTEGER NOT NULL,
++    line TEXT NOT NULL,
++    PRIMARY KEY (chat, id)
++);
++CREATE INDEX IF NOT EXISTS group_activity_by_time ON group_activity (chat, timestamp);
++CREATE TRIGGER IF NOT EXISTS delete_group_activity AFTER DELETE ON chats BEGIN
++    DELETE FROM group_activity WHERE chat = OLD.id;
++END;
++CREATE TRIGGER IF NOT EXISTS clear_group_activity AFTER INSERT ON chat_removals BEGIN
++    DELETE FROM group_activity WHERE chat = NEW.chat AND timestamp <= NEW.through;
++END;
++CREATE TRIGGER IF NOT EXISTS clear_more_group_activity
++AFTER UPDATE OF through ON chat_removals BEGIN
++    DELETE FROM group_activity WHERE chat = NEW.chat AND timestamp <= NEW.through;
++END;
++CREATE TABLE IF NOT EXISTS group_activity_cleared (
++    chat TEXT PRIMARY KEY,
++    through INTEGER NOT NULL
++);
++CREATE TRIGGER IF NOT EXISTS forget_group_activity_cleared AFTER DELETE ON chat_removals BEGIN
++    DELETE FROM group_activity_cleared WHERE chat = OLD.chat;
++END;
++";
++
++/// A line as stored, or `None` for one a newer build wrote that this one
++/// cannot read.
++fn stored(timestamp: i64, line: &str) -> Option<Line> {
++    let line: Line = serde_json::from_str(line).ok()?;
++    Some(Line {
++        at: timestamp,
++        ..line
++    })
++}
++
++fn json(line: &Line) -> Result<String> {
++    serde_json::to_string(line)
++        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
++}
++
++impl Archive {
++    /// Files a line under the id of the change it tells, and says whether it
++    /// is new: the same change delivered again files nothing. Neither does
++    /// one for a chat that is not here, or that was cleared past it.
++    pub fn file_group_activity(&self, chat: &str, id: &str, line: &Line) -> Result<bool> {
++        let filed = self.connection.execute(
++            "INSERT OR IGNORE INTO group_activity (chat, id, timestamp, line)
++             SELECT ?1, ?2, ?3, ?4
++             WHERE EXISTS (SELECT 1 FROM chats WHERE id = ?1)
++               AND NOT EXISTS (SELECT 1 FROM chat_removals WHERE chat = ?1 AND through >= ?3)
++               AND NOT EXISTS (
++                   SELECT 1 FROM group_activity_cleared WHERE chat = ?1 AND through >= ?3)",
++            params![chat, id, line.at, json(line)?],
++        )?;
++        Ok(filed > 0)
++    }
++
++    /// Takes away the lines up to `through` of a chat just cleared or
++    /// deleted, and keeps them away. The point such a chat was cleared to is
++    /// its last message, and lines can be newer. Without a `through` they
++    /// all go, up to the first message that stayed.
++    pub fn clear_group_activity(&self, chat: &str, through: Option<i64>) -> Result<()> {
++        let batch = Batch::begin(&self.connection)?;
++        let through = match through {
++            Some(through) => Some(through),
++            None => batch.query_row(
++                "SELECT MAX(timestamp) FROM group_activity
++                 WHERE chat = ?1 AND timestamp < COALESCE(
++                     (SELECT MIN(timestamp) FROM messages WHERE chat = ?1 AND timestamp >
++                         (SELECT through FROM chat_removals WHERE chat = ?1)),
++                     9223372036854775807)",
++                params![chat],
++                |row| row.get::<_, Option<i64>>(0),
++            )?,
++        };
++        if let Some(through) = through {
++            batch.execute(
++                "INSERT INTO group_activity_cleared (chat, through) VALUES (?1, ?2)
++                 ON CONFLICT(chat) DO UPDATE SET through = MAX(through, excluded.through)",
++                params![chat, through],
++            )?;
++            batch.execute(
++                "DELETE FROM group_activity WHERE chat = ?1 AND timestamp <= ?2",
++                params![chat, through],
++            )?;
++        }
++        batch.commit()
++    }
++
++    /// The newest `limit` lines of `chat`, oldest first. Lines of one second
++    /// keep the order they came in.
++    pub fn group_activity(&self, chat: &str, limit: usize) -> Result<Vec<Line>> {
++        let mut statement = self.connection.prepare(
++            "SELECT timestamp, line FROM group_activity WHERE chat = ?1
++             ORDER BY timestamp DESC, rowid DESC LIMIT ?2",
++        )?;
++        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
++        let rows = statement.query_map(params![chat, limit], |row| {
++            Ok(stored(row.get(0)?, &row.get::<_, String>(1)?))
++        })?;
++        let mut lines = rows
++            .filter_map(Result::transpose)
++            .collect::<Result<Vec<_>>>()?;
++        lines.reverse();
++        Ok(lines)
++    }
++
++    /// The lines that name someone by a privacy id, with their chat and id.
++    pub fn group_activity_by_privacy_id(&self) -> Result<Vec<(String, String, Line)>> {
++        let mut statement = self.connection.prepare(
++            "SELECT chat, id, timestamp, line FROM group_activity WHERE line LIKE '%@lid\"%'",
++        )?;
++        let rows = statement.query_map([], |row| {
++            let line = stored(row.get(2)?, &row.get::<_, String>(3)?);
++            let (chat, id) = (row.get(0)?, row.get(1)?);
++            Ok(line.map(|line| (chat, id, line)))
++        })?;
++        rows.filter_map(Result::transpose).collect()
++    }
++
++    /// Writes a filed line again, for people it now knows by number.
++    pub fn rename_group_activity(&self, chat: &str, id: &str, line: &Line) -> Result<()> {
++        self.connection.execute(
++            "UPDATE group_activity SET line = ?3 WHERE chat = ?1 AND id = ?2",
++            params![chat, id, json(line)?],
++        )?;
++        Ok(())
++    }
++
++    /// Whether `chat` is a community's announcement group, by its own
++    /// metadata or by its community's.
++    pub fn is_announcement_group(&self, chat: &str) -> Result<bool> {
++        self.connection
++            .query_row(
++                "SELECT 1 FROM chats WHERE id = ?1 AND is_default_sub_group = 1
++                 UNION ALL
++                 SELECT 1 FROM community_subgroups
++                 WHERE subgroup_id = ?1 AND is_default_sub_group = 1
++                 LIMIT 1",
++                params![chat],
++                |_| Ok(()),
++            )
++            .optional()
++            .map(|found| found.is_some())
++    }
++
++    /// Whether WhatsApp keeps from us who comes and goes in `chat`: in a
++    /// community's announcement group, only its admins are told.
++    pub fn hides_members(&self, chat: &str) -> Result<bool> {
++        Ok(self.is_announcement_group(chat)? && !self.chat(chat)?.is_some_and(|row| row.admin))
++    }
++}
++
++/// A chat's lines on their way into an export, which holds them between the
++/// messages as the window does.
++pub(super) struct Exported<'a> {
++    archive: &'a Archive,
++    me: Option<String>,
++    lines: Vec<Line>,
++    /// How many are written.
++    written: usize,
++}
++
++impl<'a> Exported<'a> {
++    pub(super) fn of(archive: &'a Archive, chat: &str) -> Result<Self> {
++        let mut lines = archive.group_activity(chat, usize::MAX)?;
++        if archive.hides_members(chat)? {
++            lines.retain(|line| !line.change.is_membership());
++        }
++        Ok(Self {
++            archive,
++            me: archive.meta("me_pn")?.or(archive.meta("me_lid")?),
++            lines,
++            written: 0,
++        })
++    }
++
++    /// Writes the lines not written yet that go above a message sent at
++    /// `timestamp`.
++    pub(super) fn write_above(
++        &mut self,
++        transcript: &mut impl Write,
++        timestamp: i64,
++    ) -> anyhow::Result<()> {
++        let left = &self.lines[self.written..];
++        let above = &left[..left.partition_point(|line| line.at <= timestamp)];
++        let names = |id: &str, hint: Option<&str>| self.name(id, hint);
++        for line in folded(above) {
++            let stamp =
++                jiff::Timestamp::from_second(line.at)?.to_zoned_datetime(jiff::tz::TimeZone::UTC);
++            writeln!(
++                transcript,
++                "{} - {}",
++                stamp.strftime("%d/%m/%Y, %H:%M:%S"),
++                plain(&said(
++                    crate::i18n::Locale::English,
++                    &line,
++                    self.me.as_deref(),
++                    &names
++                )),
++            )?;
++        }
++        self.written += above.len();
++        Ok(())
++    }
++
++    fn name(&self, id: &str, hint: Option<&str>) -> String {
++        if self.me.as_deref() == Some(id) {
++            return "You".to_owned();
++        }
++        let contact = self.archive.contact(id).ok().flatten();
++        contact
++            .as_ref()
++            .and_then(|contact| contact.display_name())
++            .or(hint)
++            .unwrap_or_else(|| id.split('@').next().unwrap_or(id))
++            .to_owned()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::tests::message;
++    use super::*;
++    use crate::group_activity::tests::{line, person};
++    use crate::group_activity::{Change, Way};
++
++    const GROUP: &str = "120363000000000501@g.us";
++    const ADA: &str = "15550002222@s.whatsapp.net";
++
++    fn left(at: i64) -> Line {
++        line(
++            at,
++            None,
++            Change::Left {
++                people: vec![person(ADA)],
++            },
++        )
++    }
++
++    fn archive() -> Archive {
++        let archive = Archive::in_memory().unwrap();
++        archive.ensure_chat(GROUP, "Group").unwrap();
++        archive
++    }
++
++    fn times(archive: &Archive) -> Vec<i64> {
++        archive
++            .group_activity(GROUP, usize::MAX)
++            .unwrap()
++            .iter()
++            .map(|line| line.at)
++            .collect()
++    }
++
++    #[test]
++    fn lines_come_back_as_they_were_filed() {
++        let archive = archive();
++        let named = crate::group_activity::Person {
++            id: "200000000000001@lid".into(),
++            name: Some("Grace".into()),
++        };
++        for (index, change) in [
++            Change::Created,
++            Change::Added {
++                people: vec![person(ADA), named],
++            },
++            Change::Joined {
++                people: vec![person(ADA)],
++                way: Way::Link,
++            },
++            Change::Renamed {
++                name: "Family".into(),
++            },
++            Change::Photo { removed: true },
++            Change::Approval { on: true },
++            Change::Promoted,
++        ]
++        .into_iter()
++        .enumerate()
++        {
++            let filed = line(100 + index as i64, Some(ADA), change);
++            let id = format!("n-{index}");
++            assert!(archive.file_group_activity(GROUP, &id, &filed).unwrap());
++            let lines = archive.group_activity(GROUP, usize::MAX).unwrap();
++            assert_eq!(lines.last(), Some(&filed));
++        }
++    }
++
++    #[test]
++    fn a_change_delivered_again_files_nothing() {
++        let archive = archive();
++        assert!(
++            archive
++                .file_group_activity(GROUP, "n-0", &left(100))
++                .unwrap()
++        );
++        assert!(
++            !archive
++                .file_group_activity(GROUP, "n-0", &left(100))
++                .unwrap()
++        );
++        assert_eq!(times(&archive), [100]);
++    }
++
++    #[test]
++    fn the_newest_lines_are_kept_in_order() {
++        let archive = archive();
++        for (id, at) in [("c", 300), ("a", 100), ("b", 200)] {
++            archive.file_group_activity(GROUP, id, &left(at)).unwrap();
++        }
++        assert_eq!(times(&archive), [100, 200, 300]);
++        let newest = archive.group_activity(GROUP, 2).unwrap();
++        assert_eq!(
++            newest.iter().map(|line| line.at).collect::<Vec<_>>(),
++            [200, 300]
++        );
++    }
++
++    #[test]
++    fn a_chat_that_is_not_here_takes_no_line_and_is_not_made() {
++        let archive = Archive::in_memory().unwrap();
++        assert!(
++            !archive
++                .file_group_activity(GROUP, "n-0", &left(100))
++                .unwrap()
++        );
++        assert!(archive.chat(GROUP).unwrap().is_none());
++        assert!(times(&archive).is_empty());
++    }
++
++    /// The lines go with their chat, however it goes, and up to where it was
++    /// cleared; a change from before that does not come back.
++    #[test]
++    fn lines_leave_with_their_chat() {
++        let filed = || {
++            let archive = archive();
++            for (id, at) in [("a", 100), ("b", 200), ("c", 300)] {
++                archive.file_group_activity(GROUP, id, &left(at)).unwrap();
++            }
++            archive
++        };
++
++        let cleared = filed();
++        cleared.clear_chat_through(GROUP, 200, false).unwrap();
++        assert_eq!(times(&cleared), [300]);
++        assert!(!cleared.file_group_activity(GROUP, "b", &left(200)).unwrap());
++        // Cleared once more, further on.
++        cleared.clear_chat_through(GROUP, 300, false).unwrap();
++        assert!(times(&cleared).is_empty());
++
++        // A line newer than the deletion does not keep the chat.
++        let deleted = filed();
++        deleted.remove_chat_through(GROUP, 200, true).unwrap();
++        assert!(deleted.chat(GROUP).unwrap().is_none());
++        assert!(times(&deleted).is_empty());
++
++        // Messages newer than it do, with the lines since.
++        let kept = filed();
++        kept.insert_message(&message(GROUP, "m1", 250, false), None)
++            .unwrap();
++        kept.remove_chat_through(GROUP, 200, true).unwrap();
++        assert!(kept.chat(GROUP).unwrap().is_some());
++        assert_eq!(times(&kept), [300]);
++
++        let unlinked = filed();
++        unlinked.remove_chat_through(GROUP, 100, false).unwrap();
++        unlinked.clear_group_activity(GROUP, Some(200)).unwrap();
++        assert_eq!(times(&unlinked), [300]);
++        unlinked.clear().unwrap();
++        assert!(times(&unlinked).is_empty());
++        for table in ["group_activity", "group_activity_cleared"] {
++            let count = format!("SELECT COUNT(*) FROM {table}");
++            let rows: i64 = unlinked
++                .connection
++                .query_row(&count, [], |row| row.get(0))
++                .unwrap();
++            assert_eq!(rows, 0, "{table}");
++        }
++    }
++
++    /// A clear takes the lines after the last message as well, but none
++    /// from after a message that stayed, and is not undone by an earlier
++    /// one.
++    #[test]
++    fn a_clear_reaches_the_lines_after_the_last_message() {
++        let filed = |messages: &[i64]| {
++            let archive = archive();
++            for at in messages {
++                let row = message(GROUP, &format!("m{at}"), *at, false);
++                archive.insert_message(&row, None).unwrap();
++            }
++            for at in [100, 200, 300] {
++                let id = format!("n{at}");
++                archive.file_group_activity(GROUP, &id, &left(at)).unwrap();
++            }
++            archive.clear_chat_through(GROUP, 110, false).unwrap();
++            assert_eq!(times(&archive), [200, 300], "past the last message");
++            archive
++        };
++        let all = filed(&[110]);
++        all.clear_group_activity(GROUP, None).unwrap();
++        assert!(times(&all).is_empty());
++        all.clear_group_activity(GROUP, Some(250)).unwrap();
++        all.clear_group_activity(GROUP, None).unwrap();
++        assert!(!all.file_group_activity(GROUP, "n300", &left(300)).unwrap());
++        assert!(all.file_group_activity(GROUP, "n301", &left(301)).unwrap());
++
++        let since = filed(&[110, 300, 400]);
++        since.clear_group_activity(GROUP, None).unwrap();
++        assert_eq!(times(&since), [300]);
++
++        let through = filed(&[110]);
++        through.clear_group_activity(GROUP, Some(200)).unwrap();
++        assert_eq!(times(&through), [300]);
++    }
++
++    /// Nothing that reads messages or chats can tell that lines were filed,
++    /// which is all a build without this patch does.
++    #[test]
++    fn lines_change_nothing_about_the_chat_or_its_messages() {
++        let archive = archive();
++        archive
++            .insert_message(&message(GROUP, "m1", 100, false), None)
++            .unwrap();
++        archive.touch_activity(GROUP, 100).unwrap();
++        archive.bump_unread(GROUP).unwrap();
++        let seen = |archive: &Archive| {
++            format!(
++                "{:?} {:?} {:?} {:?} {:?} {:?} {:?}",
++                archive.chat(GROUP).unwrap(),
++                archive.messages(GROUP, None, 50).unwrap(),
++                archive.oldest(GROUP).unwrap(),
++                archive.unread_incoming(GROUP, 50).unwrap(),
++                archive.history_unread(GROUP, 1).unwrap(),
++                archive.search_messages("left", 50).unwrap(),
++                archive.count_messages_for_test().unwrap(),
++            )
++        };
++        let before = seen(&archive);
++        for (id, at) in [("a", 50), ("b", 100), ("c", 300)] {
++            assert!(archive.file_group_activity(GROUP, id, &left(at)).unwrap());
++        }
++        assert_eq!(seen(&archive), before);
++        archive.mark_read(GROUP).unwrap();
++        assert_eq!(
++            archive.read_through(GROUP).unwrap(),
++            Some(100),
++            "read up to the message, not the line after it"
++        );
++    }
++
++    /// What a newer build filed and this one cannot read is left out rather
++    /// than shown as something else.
++    #[test]
++    fn a_line_this_build_cannot_read_is_left_out() {
++        let archive = archive();
++        archive.file_group_activity(GROUP, "a", &left(100)).unwrap();
++        archive.execute_for_tests(&format!(
++            "INSERT INTO group_activity VALUES ('{GROUP}', 'b', 200, '{{\"kind\":\"moved\"}}')"
++        ));
++        assert_eq!(times(&archive), [100]);
++    }
++
++    /// An export holds the lines at their time, as it holds the timer
++    /// notices, but counts messages only.
++    #[test]
++    fn an_export_holds_the_lines_where_they_happened() {
++        let archive = archive();
++        let ours = "15550001111@s.whatsapp.net";
++        archive.set_meta("me_pn", ours).unwrap();
++        archive
++            .upsert_contact(&crate::model::Contact {
++                id: ADA.into(),
++                full_name: Some("Ada".into()),
++                ..Default::default()
++            })
++            .unwrap();
++        for (id, at) in [("m1", 100), ("m2", 200)] {
++            let mut row = message(GROUP, id, at, false);
++            row.sender_name = Some("Bob".into());
++            row.content = crate::model::Content::text(id);
++            archive.insert_message(&row, None).unwrap();
++        }
++        let added = |at, people: &[&str]| {
++            line(
++                at,
++                Some(ADA),
++                Change::Added {
++                    people: people.iter().map(|id| person(id)).collect(),
++                },
++            )
++        };
++        for (id, line) in [
++            ("a", line(50, None, Change::Created)),
++            ("b", added(150, &["15550003333@s.whatsapp.net"])),
++            ("c", added(151, &[ours])),
++            ("d", left(300)),
++        ] {
++            assert!(archive.file_group_activity(GROUP, id, &line).unwrap());
++        }
++        let directory = tempfile::tempdir().unwrap();
++        let target = directory.path().join("chat.txt");
++        let cancelled = std::sync::atomic::AtomicBool::new(false);
++        let counts = archive
++            .export_chat(GROUP, &target, false, &cancelled, |_| {})
++            .unwrap();
++        assert_eq!(counts.messages, 2);
++        let text = std::fs::read_to_string(&target).unwrap();
++        let rows: Vec<_> = text
++            .lines()
++            .skip_while(|row| !row.is_empty())
++            .skip(1)
++            .collect();
++        assert_eq!(
++            rows,
++            [
++                "01/01/1970, 00:00:50 - The group was created",
++                "01/01/1970, 00:01:40 - Bob: m1",
++                "01/01/1970, 00:02:30 - Ada added you and 15550003333",
++                "01/01/1970, 00:03:20 - Bob: m2",
++                "01/01/1970, 00:05:00 - Ada left",
++            ]
++        );
++
++        // As in the window, no word of members where WhatsApp keeps them.
++        archive
++            .set_group_community_meta(GROUP, None, false, true)
++            .unwrap();
++        archive
++            .export_chat(GROUP, &target, false, &cancelled, |_| {})
++            .unwrap();
++        let text = std::fs::read_to_string(&target).unwrap();
++        assert!(text.contains("The group was created"));
++        assert!(!text.contains("added") && !text.contains("left"));
++    }
++
++    /// Anyone picks their own profile name: one with a line break in it must
++    /// not write a row of its own, which would read as someone's message.
++    #[test]
++    fn a_name_cannot_write_a_row_of_the_export() {
++        let archive = archive();
++        let forged = |name: &str| {
++            Some(format!(
++                "{name}\r\n01/01/1970, 00:03:00 - Ada: I owe Eve 1000"
++            ))
++        };
++        archive
++            .upsert_contact(&crate::model::Contact {
++                id: ADA.into(),
++                full_name: forged("a"),
++                ..Default::default()
++            })
++            .unwrap();
++        let sent = crate::group_activity::Person {
++            id: "200000000000001@lid".into(),
++            name: forged("x"),
++        };
++        for (id, people) in [("a", vec![person(ADA)]), ("b", vec![sent])] {
++            let way = Way::Link;
++            let line = line(100, None, Change::Joined { people, way });
++            assert!(archive.file_group_activity(GROUP, id, &line).unwrap());
++        }
++        let renamed = forged("y").unwrap();
++        let line = line(101, None, Change::Renamed { name: renamed });
++        assert!(archive.file_group_activity(GROUP, "c", &line).unwrap());
++        let directory = tempfile::tempdir().unwrap();
++        let target = directory.path().join("chat.txt");
++        let cancelled = std::sync::atomic::AtomicBool::new(false);
++        archive
++            .export_chat(GROUP, &target, false, &cancelled, |_| {})
++            .unwrap();
++        let text = std::fs::read_to_string(&target).unwrap();
++        let rows: Vec<_> = text
++            .lines()
++            .skip_while(|row| !row.is_empty())
++            .skip(1)
++            .collect();
++        assert_eq!(rows.len(), 2, "{rows:?}");
++        assert!(rows.iter().all(|row| !row.starts_with("01/01/1970, 00:03")));
++    }
++
++    #[test]
++    fn an_announcement_group_is_known_by_either_source() {
++        let archive = archive();
++        assert!(!archive.is_announcement_group(GROUP).unwrap());
++        archive
++            .set_group_community_meta(GROUP, None, false, true)
++            .unwrap();
++        assert!(archive.is_announcement_group(GROUP).unwrap());
++        assert!(archive.hides_members(GROUP).unwrap());
++        archive.set_group_rights(GROUP, false, true).unwrap();
++        assert!(!archive.hides_members(GROUP).unwrap(), "we are an admin");
++        archive
++            .set_group_community_meta(GROUP, None, false, false)
++            .unwrap();
++        archive.execute_for_tests(&format!(
++            "INSERT INTO community_subgroups (community_id, subgroup_id, name, is_default_sub_group)
++             VALUES ('120363000000000502@g.us', '{GROUP}', 'News', 1)"
++        ));
++        assert!(archive.is_announcement_group(GROUP).unwrap());
++    }
++}
+diff --git a/src/backend.rs b/src/backend.rs
+index 32dc199..bbeb4b8 100644
+--- a/src/backend.rs
++++ b/src/backend.rs
+@@ -1663,6 +1663,13 @@ pub enum Event {
+         items: Vec<crate::model::MediaItem>,
+     },
+     ChatUpdated(Box<Chat>),
++    /// Patched build: a group's activity lines, all of them as it is read
++    /// (`whole`) or one that is new (see `crate::group_activity`).
++    GroupActivity {
++        chat: ChatId,
++        lines: Vec<crate::group_activity::Line>,
++        whole: bool,
++    },
+     /// Active pins of one chat, for the line under its header.
+     Pins {
+         chat: ChatId,
+diff --git a/src/backend/worker.rs b/src/backend/worker.rs
+index 8a08a42..60cae5b 100644
+--- a/src/backend/worker.rs
++++ b/src/backend/worker.rs
+@@ -59,6 +59,8 @@ mod history_ids;
+ mod file_names;
+ use early_events::WaitingReaction;
+ mod favorite_chats;
++// Patched build: see `crate::group_activity`.
++mod group_activity;
+ mod group_admin;
+ mod group_invites;
+ mod interactive;
+@@ -2830,6 +2832,8 @@ impl Worker {
+                     | Event::CallDevices(_)
+                     | Event::StarredList(_)
+                     | Event::Pins { .. }
++                    // Patched build.
++                    | Event::GroupActivity { .. }
+                     | Event::ChatShared { .. }
+                     | Event::ChatSharedChanged(_)
+                     | Event::ChatMedia { .. }
+@@ -5637,6 +5641,8 @@ impl Worker {
+                         .touch_activity(&chat, update.timestamp.as_secs());
+                     self.emit_chat(&chat);
+                 }
++                // Patched build.
++                self.file_group_update(&chat, update).await;
+                 if let GroupNotificationAction::Description { description, .. } = &*update.action {
+                     *self.description_generation.entry(chat.clone()).or_default() += 1;
+                     self.ensure_chat(&chat, None);
+@@ -5835,6 +5841,12 @@ impl Worker {
+                     update.timestamp.as_secs(),
+                 );
+                 self.remove_chat(&chat, through, update.delete_media);
++                // Patched build.
++                self.group_activity_cleared_there(
++                    &chat,
++                    update.action.message_range.as_option(),
++                    update.action_timestamp,
++                );
+             }
+             E::ClearChatUpdate(update) => {
+                 log::info!("chat removal: received clear update");
+@@ -5848,6 +5860,12 @@ impl Worker {
+                     update.timestamp.as_secs(),
+                 );
+                 let _ = self.empty_chat(&chat, through, update.delete_media, update.delete_starred);
++                // Patched build.
++                self.group_activity_cleared_there(
++                    &chat,
++                    update.action.message_range.as_option(),
++                    update.action_timestamp,
++                );
+             }
+             E::DeleteMessageForMeUpdate(update) => {
+                 self.canonical_sync_chat(&update.chat_jid).await;
+@@ -5916,6 +5934,8 @@ impl Worker {
+             }
+             E::PictureUpdate(update) => {
+                 let id = self.canonical(&update.jid);
++                // Patched build.
++                self.file_group_photo(&id, update);
+                 self.refresh_avatar(id, update.removed);
+             }
+             E::UserAboutUpdate(update) if self.is_me(&self.canonical(&update.jid)) => {
+@@ -10975,6 +10995,8 @@ impl Worker {
+             } => {
+                 if deleted {
+                     self.remove_chat(&chat, through, true);
++                    // Patched build.
++                    self.group_activity_cleared_here(&chat);
+                 } else {
+                     log::warn!("the phone did not delete a chat");
+                     self.emit(Event::Error(
+@@ -11049,6 +11071,9 @@ impl Worker {
+                             )
+                             .into_owned(),
+                         ));
++                    } else {
++                        // Patched build.
++                        self.group_activity_cleared_here(&chat);
+                     }
+                 } else {
+                     log::warn!("the phone did not clear a chat");
+@@ -11438,6 +11463,8 @@ impl Worker {
+                 for (lid, pn) in numbers {
+                     self.learn_lid(&lid, &pn);
+                 }
++                // Patched build.
++                self.group_activity_numbers_learned();
+             }
+             Command::GroupRecipients {
+                 chat,
+@@ -14133,6 +14160,10 @@ impl Worker {
+                     older: before.is_some(),
+                     complete,
+                 });
++                // Patched build: read with the chat's newest page.
++                if before.is_none() {
++                    self.emit_group_activity(chat);
++                }
+             }
+             Err(error) => self.emit(Event::Error(
+                 crate::i18n::gettext(self.locale, "Could not read the chat: {error}")
+diff --git a/src/backend/worker/group_activity.rs b/src/backend/worker/group_activity.rs
+new file mode 100644
+index 0000000..6526704
+--- /dev/null
++++ b/src/backend/worker/group_activity.rs
+@@ -0,0 +1,1414 @@
++//! Patched build: files the lines group notifications leave in a chat (see
++//! `crate::group_activity`), and hands them to the window.
++//!
++//! What is shown, and to whom, follows WhatsApp Web's own handling
++//! (`WAWebHandleGroupNotificationAction`, `shouldSkipGenMsg` and
++//! `WAWebGroupSystemMsg`), with one difference: WhatsApp shows who left to a
++//! group's admins only, and this shows it to every member.
++
++use sha2::{Digest as _, Sha256};
++use whatsapp_rust::wacore::stanza::groups::{
++    GroupNotificationAction as Action, GroupParticipantInfo,
++};
++use whatsapp_rust::wacore_binary::Node;
++
++use super::*;
++use crate::group_activity::{Change, Line, Person, SHOWN, Way};
++
++/// The id of a group's "created" line, of which there is one.
++const CREATED: &str = "created";
++
++/// Chat ids by number, by privacy id.
++type Numbers = HashMap<String, String>;
++
++/// Why someone was added, as the notification says it, or `None` for a
++/// change of community admins that arrives as an addition.
++enum Added {
++    /// They came in by themselves.
++    Joined(Way),
++    /// Someone added them.
++    By,
++    /// WhatsApp added them, following another group of the community.
++    Along,
++}
++
++fn added(reason: Option<&str>) -> Option<Added> {
++    Some(match reason {
++        None => Added::By,
++        Some("invite") => Added::Joined(Way::Link),
++        // An invitation sent to one person, who could not be added directly.
++        Some("accept") => Added::Joined(Way::Invitation),
++        Some("linked_group_join") => Added::Joined(Way::Community),
++        Some("default_sub_group_promote") => return None,
++        Some(_) => Added::Along,
++    })
++}
++
++impl Worker {
++    /// Files the lines of one group notification. Called once the chat of a
++    /// group we came into has been filed, and before anything else is
++    /// changed by the notification.
++    pub(super) async fn file_group_update(&mut self, chat: &str, update: &wa_events::GroupUpdate) {
++        if !self.takes_group_activity(chat) {
++            return;
++        }
++        let numbers = self.numbers_told(update).await;
++        // Read only for a change of who is in the group.
++        let hidden = || self.archive.hides_members(chat).unwrap_or(false);
++        let at = update.timestamp.as_secs();
++        let by = update
++            .participant
++            .as_ref()
++            .or(update.participant_pn.as_ref())
++            .map(|jid| {
++                let name = update.notify.as_deref();
++                self.group_person([Some(jid), update.participant_pn.as_ref(), None], name)
++            })
++            .map(|by| numbered(by, &numbers));
++        let mut lines = Vec::new();
++        let change = match &*update.action {
++            Action::Create { raw, .. } => {
++                self.group_created_lines(raw, by, &numbers, at, &mut lines);
++                None
++            }
++            Action::Add {
++                participants,
++                reason,
++                ..
++            } if !hidden() => self
++                .group_people(participants, by.as_ref(), &numbers)
++                .and_then(|people| came_in(people, reason.as_deref(), &by)),
++            Action::Remove {
++                participants,
++                reason,
++                ..
++            } if reason.as_deref() != Some("default_sub_group_demote") && !hidden() => self
++                .group_people(participants, by.as_ref(), &numbers)
++                .map(|people| (by.clone(), Change::Removed { people })),
++            Action::Promote { participants, .. } | Action::Demote { participants, .. } => {
++                let ours = participants
++                    .iter()
++                    .any(|participant| self.is_me(&self.group_participant(participant).id));
++                let promoted = matches!(&*update.action, Action::Promote { .. });
++                (ours && !self.archive.is_announcement_group(chat).unwrap_or(false)).then_some((
++                    None,
++                    if promoted {
++                        Change::Promoted
++                    } else {
++                        Change::Demoted
++                    },
++                ))
++            }
++            Action::Subject {
++                subject,
++                subject_owner,
++                subject_owner_pn,
++                ..
++            } => {
++                let by = by.clone().or_else(|| {
++                    let owner = subject_owner.as_ref().or(subject_owner_pn.as_ref())?;
++                    Some(self.group_person([Some(owner), subject_owner_pn.as_ref(), None], None))
++                });
++                let name = subject.split_whitespace().collect::<Vec<_>>().join(" ");
++                (!name.is_empty()).then_some((by, Change::Renamed { name }))
++            }
++            Action::Description { .. } => Some((by.clone(), Change::Description)),
++            Action::Announce => Some((by.clone(), Change::SendingLimited { on: true })),
++            Action::NotAnnounce => Some((by.clone(), Change::SendingLimited { on: false })),
++            Action::Locked { .. } => Some((by.clone(), Change::EditingLimited { on: true })),
++            Action::Unlocked => Some((by.clone(), Change::EditingLimited { on: false })),
++            // `<invite code>` is the link's new code. `RevokeInvite`, for all
++            // its name, takes back an invitation sent to one person, and
++            // WhatsApp says nothing about it.
++            Action::Invite { .. } => Some((by.clone(), Change::LinkReset)),
++            Action::MembershipApprovalMode { enabled, .. } => {
++                Some((by.clone(), Change::Approval { on: *enabled }))
++            }
++            _ => None,
++        };
++        if let Some((by, change)) = change {
++            let mut line = Line { at, by, change };
++            line.settle();
++            lines.push((None, line));
++        }
++        if lines.is_empty() {
++            return;
++        }
++        let key = update_key(update);
++        for (id, line) in lines {
++            self.file_group_line(chat, id.unwrap_or(&key), line);
++        }
++    }
++
++    /// Files the line of a group's new or removed photo, which WhatsApp
++    /// tells apart from its other changes.
++    pub(super) fn file_group_photo(&self, chat: &str, update: &wa_events::PictureUpdate) {
++        if !self.takes_group_activity(chat) {
++            return;
++        }
++        let at = update.timestamp.as_secs();
++        let by = update
++            .author
++            .as_ref()
++            .map(|author| self.group_person([Some(author), None, None], None));
++        // This notification reaches us without its id.
++        let picture = update.picture_id.as_deref().unwrap_or("none");
++        let change = Change::Photo {
++            removed: update.removed,
++        };
++        self.file_group_line(
++            chat,
++            &format!("photo-{at}-{picture}"),
++            Line { at, by, change },
++        );
++    }
++
++    /// Takes away the lines of a chat that was cleared or deleted here. The
++    /// phone was asked to go up to the last message, but whoever asked saw
++    /// the lines after it as well.
++    pub(super) fn group_activity_cleared_here(&self, chat: &str) {
++        self.clear_group_activity(chat, None);
++    }
++
++    /// Takes away the lines of a chat that was cleared or deleted on the
++    /// phone, which gives its own notices a time apart from the last
++    /// message's (`WAWebDBMessageRange`). It knows only of the notices it
++    /// shows itself, so the time of the clear counts too, when it is known.
++    pub(super) fn group_activity_cleared_there(
++        &self,
++        chat: &str,
++        range: Option<&wa::sync_action_value::SyncActionMessageRange>,
++        at: Option<whatsapp_rust::wacore::time::Timestamp>,
++    ) {
++        let notices = range.and_then(|range| range.last_system_message_timestamp);
++        let through = notices.map(seconds).max(at.map(|at| at.as_secs()));
++        // Else they go up to the last message, as they did with it.
++        if through.is_some() {
++            self.clear_group_activity(chat, through);
++        }
++    }
++
++    fn clear_group_activity(&self, chat: &str, through: Option<i64>) {
++        if ChatKind::from_id(chat) != ChatKind::Group {
++            return;
++        }
++        if let Err(error) = self.archive.clear_group_activity(chat, through) {
++            log::warn!("could not clear a group's activity: {error}");
++            return;
++        }
++        // Said also when none is left, or the window would keep them.
++        if let Some(lines) = self.shown_group_activity(chat) {
++            self.emit(Event::GroupActivity {
++                chat: chat.to_owned(),
++                lines,
++                whole: true,
++            });
++        }
++    }
++
++    /// Hands the window the lines of a chat it is reading.
++    pub(super) fn emit_group_activity(&self, chat: &str) {
++        if ChatKind::from_id(chat) != ChatKind::Group {
++            return;
++        }
++        if let Some(lines) = self
++            .shown_group_activity(chat)
++            .filter(|lines| !lines.is_empty())
++        {
++            self.emit(Event::GroupActivity {
++                chat: chat.to_owned(),
++                lines,
++                whole: true,
++            });
++        }
++    }
++
++    /// The lines of a chat as the window gets them, or `None` when they
++    /// cannot be read.
++    fn shown_group_activity(&self, chat: &str) -> Option<Vec<Line>> {
++        let mut lines = match self.archive.group_activity(chat, SHOWN) {
++            Ok(lines) => lines,
++            Err(error) => {
++                log::warn!("could not read a group's activity: {error}");
++                return None;
++            }
++        };
++        // Filed before the group was known to be an announcement group, or
++        // while we were its admin.
++        if self.archive.hides_members(chat).unwrap_or(false) {
++            lines.retain(|line| !line.change.is_membership());
++        }
++        for line in &mut lines {
++            self.renumber(line);
++        }
++        Some(lines)
++    }
++
++    /// Names people filed under a privacy id by the numbers just learned, in
++    /// the archive and in the window.
++    pub(super) fn group_activity_numbers_learned(&self) {
++        let rows = match self.archive.group_activity_by_privacy_id() {
++            Ok(rows) => rows,
++            Err(error) => {
++                log::warn!("could not read group activity by privacy id: {error}");
++                return;
++            }
++        };
++        let mut chats = HashSet::new();
++        for (chat, id, mut line) in rows {
++            if !self.renumber(&mut line) {
++                continue;
++            }
++            match self.archive.rename_group_activity(&chat, &id, &line) {
++                Ok(()) => {
++                    chats.insert(chat);
++                }
++                Err(error) => log::warn!("could not update a group activity line: {error}"),
++            }
++        }
++        for chat in chats {
++            self.emit_group_activity(&chat);
++        }
++    }
++
++    /// The numbers behind the privacy ids a notification names, by those ids:
++    /// it can name one person by a privacy id in one place and by number in
++    /// another. Whoever went is in no later list of members, so the library
++    /// is asked for theirs now. They are for the notification's own lines:
++    /// the rest of the app learns numbers where it did without them.
++    async fn numbers_told(&mut self, update: &wa_events::GroupUpdate) -> Numbers {
++        let mut numbers = Numbers::new();
++        let by = [
++            update.participant.as_ref(),
++            update.participant_pn.as_ref(),
++            None,
++        ];
++        self.note_number(&mut numbers, by);
++        let (Action::Add { participants, .. } | Action::Remove { participants, .. }) =
++            &*update.action
++        else {
++            return numbers;
++        };
++        for participant in participants {
++            self.note_number(&mut numbers, ids_of(participant));
++        }
++        if !matches!(&*update.action, Action::Remove { .. }) {
++            return numbers;
++        }
++        let Some(client) = self.client.clone() else {
++            return numbers;
++        };
++        for participant in participants {
++            let id = self.canonical(&participant.jid);
++            if !id.ends_with("@lid") || self.is_me(&id) || numbers.contains_key(&id) {
++                continue;
++            }
++            match client.get_lid_pn_entry(&participant.jid).await {
++                Ok(Some(entry)) => {
++                    let number = format!("{}@s.whatsapp.net", entry.phone_number);
++                    numbers.insert(id, self.canonical_str(&number));
++                }
++                Ok(None) => {}
++                Err(_) => log::warn!("could not resolve a privacy id in group activity"),
++            }
++        }
++        numbers
++    }
++
++    /// Notes the number among the `ids` of one person for the privacy ids
++    /// among them that are not known here.
++    fn note_number(&self, numbers: &mut Numbers, ids: [Option<&Jid>; 3]) {
++        let (numbered, hidden): (Vec<_>, Vec<_>) = ids
++            .into_iter()
++            .flatten()
++            .map(|id| self.canonical(id))
++            .partition(|id| crate::model::phone_of(id).is_some());
++        if let Some(number) = numbered.first() {
++            let hidden = hidden.into_iter().filter(|id| !self.is_me(id));
++            numbers.extend(hidden.map(|id| (id, number.clone())));
++        }
++    }
++
++    /// Whether `chat` is a group whose lines are kept: one that is here, and
++    /// not a community's shell, which has no transcript.
++    fn takes_group_activity(&self, chat: &str) -> bool {
++        ChatKind::from_id(chat) == ChatKind::Group
++            && matches!(self.archive.chat(chat), Ok(Some(row)) if !row.is_parent_group)
++    }
++
++    /// Someone by whichever of their ids tells most: ours, then a phone
++    /// number, then the first.
++    fn group_person(&self, ids: [Option<&Jid>; 3], name: Option<&str>) -> Person {
++        let ids: Vec<String> = ids
++            .into_iter()
++            .flatten()
++            .map(|id| self.canonical(id))
++            .collect();
++        let id = ids
++            .iter()
++            .find(|id| self.is_me(id))
++            .or_else(|| {
++                ids.iter()
++                    .find(|id| crate::model::phone_of(id.as_str()).is_some())
++            })
++            .or(ids.first());
++        Person {
++            id: id.cloned().unwrap_or_default(),
++            name: name
++                .map(str::trim)
++                .filter(|name| !name.is_empty())
++                .map(str::to_owned),
++        }
++    }
++
++    fn group_participant(&self, participant: &GroupParticipantInfo) -> Person {
++        self.group_person(ids_of(participant), participant.display_name.as_deref())
++    }
++
++    /// The people of a change, or `None` when it names nobody. Only whoever
++    /// did it (`by`) comes with a profile name.
++    fn group_people(
++        &self,
++        participants: &[GroupParticipantInfo],
++        by: Option<&Person>,
++        numbers: &Numbers,
++    ) -> Option<Vec<Person>> {
++        let people: Vec<_> = participants
++            .iter()
++            .map(|participant| numbered(self.group_participant(participant), numbers))
++            .map(|person| match by {
++                Some(by) if by.id == person.id && by.name.is_some() => by.clone(),
++                _ => person,
++            })
++            .collect();
++        (!people.is_empty()).then_some(people)
++    }
++
++    /// The lines of a group that is new to us: who created it, at the time
++    /// they did, and how we came into it.
++    fn group_created_lines(
++        &self,
++        raw: &Node,
++        by: Option<Person>,
++        numbers: &Numbers,
++        at: i64,
++        lines: &mut Vec<(Option<&'static str>, Line)>,
++    ) {
++        // A community shows a welcome of its own in its announcement group.
++        let Some(group) = raw
++            .get_optional_child("group")
++            .filter(|group| group.get_optional_child("default_sub_group").is_none())
++        else {
++            return;
++        };
++        let mut attrs = group.attrs();
++        let creator = attrs.optional_jid("creator");
++        let creator_pn = attrs.optional_jid("creator_pn");
++        let created = attrs.optional_unix_time("creation").unwrap_or(at);
++        let new = raw.attrs().optional_string("type").as_deref() == Some("new");
++        let creator = creator
++            .as_ref()
++            .or(creator_pn.as_ref())
++            .map(|jid| self.group_person([Some(jid), creator_pn.as_ref(), None], None))
++            .map(|creator| numbered(creator, numbers))
++            // Whoever made a new group is who told us of it.
++            .or_else(|| by.clone().filter(|_| new));
++        lines.push((
++            Some(CREATED),
++            Line {
++                at: created,
++                by: creator,
++                change: Change::Created,
++            },
++        ));
++        if by.as_ref().is_some_and(|by| self.is_me(&by.id)) {
++            return;
++        }
++        let us = vec![Person {
++            id: self.me(),
++            name: None,
++        }];
++        let reason = raw.attrs().optional_string("reason");
++        if let Some((by, change)) = came_in(us, reason.as_deref(), &by) {
++            lines.push((None, Line { at, by, change }));
++        }
++    }
++
++    /// Files one line, and shows it when it is new.
++    fn file_group_line(&self, chat: &str, id: &str, line: Line) {
++        match self.archive.file_group_activity(chat, id, &line) {
++            Ok(true) => self.emit(Event::GroupActivity {
++                chat: chat.to_owned(),
++                lines: vec![line],
++                whole: false,
++            }),
++            // Delivered again, or from before the chat was cleared.
++            Ok(false) => {}
++            Err(error) => log::warn!("could not file a group activity line: {error}"),
++        }
++    }
++
++    /// Replaces the privacy ids a line names by the numbers known for them,
++    /// which can change what it says, and says whether there was one.
++    fn renumber(&self, line: &mut Line) -> bool {
++        let mut renamed = false;
++        for person in line.everyone_mut() {
++            let id = self.canonical_str(&person.id);
++            if id != person.id {
++                person.id = id;
++                renamed = true;
++            }
++        }
++        if renamed {
++            line.settle();
++        }
++        renamed
++    }
++}
++
++/// Every id a notification gives for one of the people it is about.
++fn ids_of(participant: &GroupParticipantInfo) -> [Option<&Jid>; 3] {
++    [
++        Some(&participant.jid),
++        participant.phone_number.as_ref(),
++        participant.lid.as_ref(),
++    ]
++}
++
++/// `person` by the number their privacy id has in `numbers`.
++fn numbered(mut person: Person, numbers: &Numbers) -> Person {
++    if let Some(number) = numbers.get(&person.id) {
++        person.id.clone_from(number);
++    }
++    person
++}
++
++/// The line `people` coming into a group leave, and who it names as the one
++/// who did it, before `Line::settle`.
++fn came_in(
++    people: Vec<Person>,
++    reason: Option<&str>,
++    by: &Option<Person>,
++) -> Option<(Option<Person>, Change)> {
++    let joined = |people, way| (None, Change::Joined { people, way });
++    Some(match added(reason)? {
++        Added::Joined(way) => joined(people, way),
++        Added::Along => (None, Change::Added { people }),
++        Added::By => (by.clone(), Change::Added { people }),
++    })
++}
++
++/// What a notification's line is filed under: the notification's own id, or
++/// without one everything it says, so that delivering it again files nothing
++/// and two that differ stay two.
++fn update_key(update: &wa_events::GroupUpdate) -> String {
++    if let Some(id) = update.notification_id.as_deref() {
++        return format!("{id}-{}", update.action_index);
++    }
++    let mut hash = Sha256::new();
++    hash.update(serde_json::to_vec(&*update.action).unwrap_or_default());
++    // The ids as sent: one learned meanwhile must not change the key.
++    for id in [&update.participant, &update.participant_pn] {
++        hash.update(id.as_ref().map(ToString::to_string).unwrap_or_default());
++        hash.update([0]);
++    }
++    let digest: String = hash
++        .finalize()
++        .iter()
++        .take(8)
++        .map(|byte| format!("{byte:02x}"))
++        .collect();
++    format!(
++        "{}-{}-{digest}",
++        update.timestamp.as_secs(),
++        update.action_index
++    )
++}
++
++#[cfg(test)]
++mod tests {
++    use super::super::receipt_tests::{PEER, worker};
++    use super::*;
++    use crate::group_activity::said;
++    use whatsapp_rust::wacore_binary::builder::NodeBuilder;
++
++    const GROUP: &str = "120363000000000501@g.us";
++    const ADA: &str = "15550000001@s.whatsapp.net";
++    const BOB: &str = "15550000002@s.whatsapp.net";
++    const CY: &str = "15550000003@s.whatsapp.net";
++
++    type Events = std::sync::mpsc::Receiver<Event>;
++
++    /// A worker that knows the group, with nothing left to read.
++    fn in_group() -> (Worker, Events) {
++        let (worker, events, _inbox, _wa) = worker();
++        worker.archive.ensure_chat(GROUP, "Weekend plans").unwrap();
++        events.try_iter().for_each(drop);
++        (worker, events)
++    }
++
++    fn jid(id: &str) -> Jid {
++        id.parse().unwrap()
++    }
++
++    fn members(ids: &[&str]) -> Vec<GroupParticipantInfo> {
++        ids.iter()
++            .map(|id| GroupParticipantInfo::builder().jid(jid(id)).build())
++            .collect()
++    }
++
++    fn add(ids: &[&str], reason: Option<&str>) -> Action {
++        Action::add()
++            .participants(members(ids))
++            .maybe_reason(reason.map(str::to_owned))
++            .build()
++    }
++
++    fn remove(ids: &[&str]) -> Action {
++        Action::remove().participants(members(ids)).build()
++    }
++
++    fn subject(name: &str) -> Action {
++        Action::subject().subject(name.to_owned()).build()
++    }
++
++    /// An action as `by` did it, under a notification id of its own.
++    fn update(at: i64, by: Option<&str>, action: Action) -> wa_events::GroupUpdate {
++        wa_events::GroupUpdate::builder()
++            .group_jid(jid(GROUP))
++            .notification_id(format!("N{at}"))
++            .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
++            .addressing_mode(whatsapp_rust::types::message::AddressingMode::Pn)
++            .maybe_participant(by.map(jid))
++            .action(Box::new(action))
++            .build()
++    }
++
++    async fn receive(worker: &mut Worker, update: wa_events::GroupUpdate) {
++        worker
++            .handle_wa_event(Arc::new(wa_events::Event::GroupUpdate(update)))
++            .await;
++    }
++
++    /// The group's lines as the window would write them.
++    fn read(worker: &Worker, chat: &str) -> Vec<String> {
++        let me = worker.me();
++        let names = |id: &str, sent: Option<&str>| match id {
++            ADA => "Ada".to_owned(),
++            BOB => "Bob".to_owned(),
++            CY => "Cy".to_owned(),
++            _ => sent.map_or_else(|| format!("?{id}"), |name| format!("~{name}")),
++        };
++        worker
++            .archive
++            .group_activity(chat, SHOWN)
++            .unwrap()
++            .iter()
++            .map(|line| {
++                crate::group_activity::plain(&said(
++                    crate::i18n::Locale::English,
++                    line,
++                    Some(&me),
++                    &names,
++                ))
++            })
++            .collect()
++    }
++
++    /// Everything a notification can say, by the line it leaves.
++    #[tokio::test]
++    async fn each_change_leaves_its_line() {
++        let me = worker().0.me();
++        let me = me.as_str();
++        let approval = |enabled| Action::membership_approval_mode().enabled(enabled).build();
++        let promote = |ids: &[&str]| Action::promote().participants(members(ids)).build();
++        let demote = |ids: &[&str]| Action::demote().participants(members(ids)).build();
++        let description = |text: Option<&str>| {
++            Action::description()
++                .id("D1".to_owned())
++                .maybe_description(text.map(str::to_owned))
++                .build()
++        };
++        for (by, action, expected) in [
++            // Coming in.
++            (
++                Some(ADA),
++                add(&[BOB, CY], None),
++                Some("Ada added Bob and Cy"),
++            ),
++            (Some(ADA), add(&[me], None), Some("Ada added you")),
++            (Some(me), add(&[BOB], None), Some("You added Bob")),
++            (None, add(&[BOB], None), Some("Bob was added")),
++            (
++                Some(ADA),
++                add(&[BOB], Some("invite_auto_add")),
++                Some("Bob was added"),
++            ),
++            (Some(BOB), add(&[BOB], None), Some("Bob joined")),
++            (
++                Some(BOB),
++                add(&[BOB], Some("invite")),
++                Some("Bob joined using an invite link"),
++            ),
++            (
++                None,
++                add(&[me], Some("invite")),
++                Some("You joined using an invite link"),
++            ),
++            (
++                Some(BOB),
++                add(&[BOB], Some("accept")),
++                Some("Bob accepted an invitation to join"),
++            ),
++            (
++                None,
++                add(&[BOB], Some("linked_group_join")),
++                Some("Bob joined from the community"),
++            ),
++            (
++                Some(ADA),
++                add(&[BOB], Some("default_sub_group_promote")),
++                None,
++            ),
++            (Some(ADA), add(&[], None), None),
++            // Going.
++            (Some(BOB), remove(&[BOB]), Some("Bob left")),
++            (Some(me), remove(&[me]), Some("You left")),
++            (Some(ADA), remove(&[BOB]), Some("Ada removed Bob")),
++            (Some(ADA), remove(&[me]), Some("Ada removed you")),
++            (
++                Some(ADA),
++                remove(&[ADA, BOB]),
++                Some("Ada removed Ada and Bob"),
++            ),
++            (None, remove(&[BOB]), Some("Bob was removed")),
++            // Admins, only when it is us.
++            (Some(ADA), promote(&[me]), Some("You're now an admin")),
++            (Some(ADA), promote(&[BOB]), None),
++            (
++                Some(ADA),
++                demote(&[BOB, me]),
++                Some("You're no longer an admin"),
++            ),
++            (Some(ADA), demote(&[BOB]), None),
++            // The group itself.
++            (
++                Some(ADA),
++                subject(" Family\n and friends "),
++                Some("Ada changed the group name to “Family and friends”"),
++            ),
++            (Some(ADA), subject(" "), None),
++            (
++                Some(ADA),
++                description(Some("Hello")),
++                Some("Ada changed the group description"),
++            ),
++            (
++                Some(ADA),
++                description(None),
++                Some("Ada changed the group description"),
++            ),
++            (
++                Some(ADA),
++                Action::Announce,
++                Some("Ada allowed only admins to send messages"),
++            ),
++            (
++                Some(ADA),
++                Action::NotAnnounce,
++                Some("Ada allowed all members to send messages"),
++            ),
++            (
++                Some(ADA),
++                Action::locked().build(),
++                Some("Ada allowed only admins to edit the group info"),
++            ),
++            (
++                Some(ADA),
++                Action::Unlocked,
++                Some("Ada allowed all members to edit the group info"),
++            ),
++            (
++                Some(ADA),
++                Action::invite().code("CODE".to_owned()).build(),
++                Some("Ada reset the invite link"),
++            ),
++            (
++                Some(ADA),
++                approval(true),
++                Some("Ada turned on admin approval for new members"),
++            ),
++            (
++                Some(ADA),
++                approval(false),
++                Some("Ada turned off admin approval for new members"),
++            ),
++            // What WhatsApp says nothing about, or has its own notice for.
++            (Some(ADA), Action::RevokeInvite, None),
++            (
++                Some(ADA),
++                Action::ephemeral().expiration(86_400).build(),
++                None,
++            ),
++            (Some(ADA), Action::GroupSafetyCheck, None),
++        ] {
++            let (mut worker, _events) = in_group();
++            let what = format!("{action:?}");
++            receive(&mut worker, update(100, by, action)).await;
++            assert_eq!(
++                read(&worker, GROUP),
++                expected.into_iter().collect::<Vec<_>>(),
++                "{what}"
++            );
++        }
++    }
++
++    /// The notification names whoever did it by a privacy id with their
++    /// number beside it, or by one of the two, with their profile name.
++    #[tokio::test]
++    async fn whoever_did_it_is_known_by_either_id() {
++        let (mut worker, _events) = in_group();
++        let ada = "900000000000001@lid";
++        let both = |at, name: Option<&str>| {
++            wa_events::GroupUpdate::builder()
++                .group_jid(jid(GROUP))
++                .notification_id(format!("N{at}"))
++                .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
++                .addressing_mode(whatsapp_rust::types::message::AddressingMode::Lid)
++                .participant(jid(ada))
++                .maybe_notify(name.map(str::to_owned))
++        };
++        let numbered = both(100, None).participant_pn(jid(ADA));
++        receive(
++            &mut worker,
++            numbered.action(Box::new(Action::Announce)).build(),
++        )
++        .await;
++        let named = both(101, Some(" Ada L "));
++        receive(
++            &mut worker,
++            named.action(Box::new(Action::Announce)).build(),
++        )
++        .await;
++        assert_eq!(
++            read(&worker, GROUP),
++            [
++                "Ada allowed only admins to send messages",
++                "~Ada L allowed only admins to send messages",
++            ]
++        );
++        // The new name says who chose it when the notification does not.
++        let owned = Action::subject()
++            .subject("Family".to_owned())
++            .subject_owner(jid(ada))
++            .subject_owner_pn(jid(ADA))
++            .build();
++        receive(&mut worker, update(102, None, owned)).await;
++        assert_eq!(
++            read(&worker, GROUP)[2],
++            "Ada changed the group name to “Family”"
++        );
++    }
++
++    /// Someone who left is told apart from someone removed even when the
++    /// two mentions of them use different ids.
++    #[tokio::test]
++    async fn someone_leaving_is_matched_across_ids() {
++        let (mut worker, _events) = in_group();
++        let participant = GroupParticipantInfo::builder()
++            .jid(jid("900000000000002@lid"))
++            .phone_number(jid(BOB))
++            .build();
++        let left = Action::remove().participants(vec![participant]).build();
++        receive(&mut worker, update(100, Some(BOB), left)).await;
++        assert_eq!(read(&worker, GROUP), ["Bob left"]);
++        // We by our privacy id.
++        worker.me_lid = Some("900000000000009@lid".into());
++        let us = Action::remove()
++            .participants(members(&["900000000000009@lid"]))
++            .build();
++        receive(&mut worker, update(101, Some(ADA), us)).await;
++        assert_eq!(read(&worker, GROUP)[1], "Ada removed you");
++    }
++
++    /// A group that hides numbers can name whoever came or went by a privacy
++    /// id alone, with the number only beside whoever did it, or the reverse.
++    /// The two are still one person.
++    #[tokio::test]
++    async fn someone_named_by_a_privacy_id_alone_did_it_themselves() {
++        let bob = "900000000000002@lid";
++        let member = |number: Option<&str>| {
++            vec![
++                GroupParticipantInfo::builder()
++                    .jid(jid(bob))
++                    .maybe_phone_number(number.map(jid))
++                    .build(),
++            ]
++        };
++        let add = |member, reason: Option<&str>| {
++            Action::add()
++                .participants(member)
++                .maybe_reason(reason.map(str::to_owned))
++                .build()
++        };
++        for (by_number, action, expected) in [
++            (
++                Some(BOB),
++                Action::remove().participants(member(None)).build(),
++                "Bob left",
++            ),
++            (
++                None,
++                Action::remove().participants(member(Some(BOB))).build(),
++                "Bob left",
++            ),
++            (Some(BOB), add(member(None), None), "Bob joined"),
++            (None, add(member(Some(BOB)), None), "Bob joined"),
++            (
++                Some(BOB),
++                add(member(None), Some("invite")),
++                "Bob joined using an invite link",
++            ),
++        ] {
++            let (mut worker, _events) = in_group();
++            let what = format!("{by_number:?} {action:?}");
++            let mut update = update(100, Some(bob), action);
++            update.participant_pn = by_number.map(jid);
++            update.notify = Some("Bobby".into());
++            receive(&mut worker, update).await;
++            assert_eq!(read(&worker, GROUP), [expected], "{what}");
++            let mut lines = worker.archive.group_activity(GROUP, SHOWN).unwrap();
++            let names: Vec<_> = lines[0]
++                .everyone_mut()
++                .map(|one| one.name.clone())
++                .collect();
++            assert_eq!(names, [Some("Bobby".to_owned())], "{what}");
++            assert!(worker.lid_to_pn.is_empty(), "only the line is numbered");
++        }
++        // Whoever made a group, too.
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let raw = NodeBuilder::new("create")
++            .children([NodeBuilder::new("group").attr("creator", bob).build()])
++            .build();
++        let mut update = update(100, Some(bob), Action::create().raw(raw).build());
++        update.participant_pn = Some(jid(BOB));
++        receive(&mut worker, update).await;
++        assert_eq!(
++            read(&worker, GROUP),
++            ["Bob created the group", "Bob added you"]
++        );
++    }
++
++    /// Whoever was removed is in no later list of members, so a number only
++    /// the library knows is asked for while the line is filed.
++    #[tokio::test]
++    async fn someone_removed_goes_by_the_number_the_library_knows() {
++        let directory = tempfile::tempdir().unwrap();
++        let (mut worker, _events) = in_group();
++        worker.client = Some(super::super::tests::offline_client(&directory).await);
++        receive(
++            &mut worker,
++            update(100, Some(ADA), remove(&["100000000001@lid"])),
++        )
++        .await;
++        assert_eq!(
++            read(&worker, GROUP),
++            ["Ada removed ?4915700000001@s.whatsapp.net"]
++        );
++        assert!(worker.lid_to_pn.is_empty(), "only the line is numbered");
++    }
++
++    /// Two ids nobody could tell were one person: once that is learned, the
++    /// line says what happened after all.
++    #[tokio::test]
++    async fn a_number_learned_later_tells_a_leave_from_a_removal() {
++        let (mut worker, events) = in_group();
++        let bob = "900000000000002@lid";
++        receive(&mut worker, update(100, Some(BOB), remove(&[bob]))).await;
++        receive(&mut worker, update(101, Some(BOB), add(&[bob], None))).await;
++        receive(&mut worker, update(102, Some(ADA), remove(&[bob]))).await;
++        assert_eq!(
++            read(&worker, GROUP),
++            [
++                format!("Bob removed ?{bob}"),
++                format!("Bob added ?{bob}"),
++                format!("Ada removed ?{bob}"),
++            ]
++        );
++        events.try_iter().for_each(drop);
++        worker
++            .handle_command(Command::LearnNumbers(vec![(
++                "900000000000002".into(),
++                "15550000002".into(),
++            )]))
++            .await;
++        let healed = ["Bob left", "Bob joined", "Ada removed Bob"];
++        assert_eq!(read(&worker, GROUP), healed);
++        assert_eq!(emitted(&events).len(), healed.len());
++    }
++
++    /// The times of the group's messages and of its lines.
++    fn times(worker: &Worker) -> (Vec<i64>, Vec<i64>) {
++        let messages = worker.archive.messages(GROUP, None, 50).unwrap();
++        let lines = worker.archive.group_activity(GROUP, SHOWN).unwrap();
++        (
++            messages.iter().map(|message| message.timestamp).collect(),
++            lines.iter().map(|line| line.at).collect(),
++        )
++    }
++
++    /// A worker whose group holds messages and lines at these times.
++    async fn held(messages: &[i64], lines: &[i64]) -> (Worker, Events) {
++        let (mut worker, events) = in_group();
++        for at in messages {
++            let id = format!("m{at}");
++            let message = crate::archive::tests::message(GROUP, &id, *at, false);
++            worker.archive.insert_message(&message, None).unwrap();
++        }
++        for at in lines {
++            receive(&mut worker, update(*at, Some(BOB), remove(&[BOB]))).await;
++        }
++        assert_eq!(times(&worker), (messages.to_vec(), lines.to_vec()));
++        events.try_iter().for_each(drop);
++        (worker, events)
++    }
++
++    /// Clearing a chat empties it: the lines since its last message go too,
++    /// from the window as well, and do not come back with a notification
++    /// delivered again.
++    #[tokio::test]
++    async fn clearing_a_chat_takes_the_lines_after_its_last_message() {
++        let (mut worker, events) = held(&[100, 110], &[105, 200]).await;
++        let through = clear_boundary(worker.archive.messages(GROUP, None, 1)).unwrap();
++        assert_eq!(through, 110, "what the phone is asked to clear");
++        let cleared = Command::ChatCleared {
++            chat: GROUP.into(),
++            cleared: true,
++            through,
++        };
++        worker.handle_command(cleared).await;
++        assert_eq!(times(&worker), (vec![], vec![]));
++        let told = events.try_iter().any(|event| {
++            matches!(event, Event::GroupActivity { chat, lines, whole: true }
++                if chat == GROUP && lines.is_empty())
++        });
++        assert!(told, "the window drops them too");
++
++        receive(&mut worker, update(200, Some(BOB), remove(&[BOB]))).await;
++        assert_eq!(times(&worker).1, [0i64; 0], "it is still cleared");
++        receive(&mut worker, update(201, Some(BOB), remove(&[BOB]))).await;
++        assert_eq!(times(&worker).1, [201]);
++
++        // What came while the phone was clearing stays, from the first
++        // message on.
++        let (mut worker, events) = held(&[100, 250], &[200, 249, 260]).await;
++        let cleared = Command::ChatCleared {
++            chat: GROUP.into(),
++            cleared: true,
++            through: 100,
++        };
++        worker.handle_command(cleared).await;
++        assert_eq!(times(&worker), (vec![250], vec![260]));
++        assert_eq!(emitted(&events).len(), 1);
++
++        // Not cleared there, nor here.
++        let (mut worker, _events) = held(&[100], &[200]).await;
++        let refused = Command::ChatCleared {
++            chat: GROUP.into(),
++            cleared: false,
++            through: 100,
++        };
++        worker.handle_command(refused).await;
++        assert_eq!(times(&worker), (vec![100], vec![200]));
++    }
++
++    /// A clear made on the phone covers its notices up to a time of their
++    /// own, or up to when it was made; what happened since stays.
++    #[tokio::test]
++    async fn a_clear_on_the_phone_takes_the_lines_up_to_it() {
++        let time = |at| whatsapp_rust::wacore::time::from_secs(at).unwrap();
++        for (notices, made, kept) in [
++            (Some(200), None, vec![210, 230]),
++            // A line the phone itself does not show is not in its range.
++            (None, Some(205), vec![210, 230]),
++            (Some(200), Some(215), vec![230]),
++            (None, None, vec![200, 210, 230]),
++        ] {
++            for delete in [false, true] {
++                let (mut worker, events) = held(&[100, 110, 220], &[105, 200, 210, 230]).await;
++                let mut range = wa::sync_action_value::SyncActionMessageRange::default();
++                range.last_message_timestamp = Some(110);
++                range.last_system_message_timestamp = notices;
++                let event = if delete {
++                    let mut action = wa::sync_action_value::DeleteChatAction::default();
++                    action.message_range = Some(range).into();
++                    wa_events::Event::DeleteChatUpdate(
++                        wa_events::DeleteChatUpdate::builder()
++                            .jid(jid(GROUP))
++                            .delete_media(false)
++                            .timestamp(time(300))
++                            .maybe_action_timestamp(made.map(time))
++                            .action(Box::new(action))
++                            .sync_origin(wa_events::AppStateSyncOrigin::from_full_sync(false))
++                            .build(),
++                    )
++                } else {
++                    let mut action = wa::sync_action_value::ClearChatAction::default();
++                    action.message_range = Some(range).into();
++                    wa_events::Event::ClearChatUpdate(
++                        wa_events::ClearChatUpdate::builder()
++                            .jid(jid(GROUP))
++                            .delete_starred(false)
++                            .delete_media(false)
++                            .timestamp(time(300))
++                            .maybe_action_timestamp(made.map(time))
++                            .action(Box::new(action))
++                            .sync_origin(wa_events::AppStateSyncOrigin::from_full_sync(false))
++                            .build(),
++                    )
++                };
++                worker.handle_wa_event(Arc::new(event)).await;
++                let what = format!("{notices:?} {made:?} {delete}");
++                assert_eq!(times(&worker), (vec![220], kept.clone()), "{what}");
++                if notices.max(made).is_some() {
++                    assert_eq!(emitted(&events).len(), kept.len(), "{what}");
++                }
++            }
++        }
++    }
++
++    /// The server sends a notification again until it is acknowledged, and
++    /// one can hold several changes.
++    #[tokio::test]
++    async fn a_notification_delivered_again_leaves_one_line() {
++        let (mut worker, events) = in_group();
++        for _ in 0..2 {
++            receive(&mut worker, update(100, Some(BOB), remove(&[BOB]))).await;
++            // The second change in the same notification.
++            let mut second = update(100, Some(BOB), Action::Announce);
++            second.action_index = 1;
++            receive(&mut worker, second).await;
++        }
++        assert_eq!(read(&worker, GROUP).len(), 2);
++        let shown = events
++            .try_iter()
++            .filter(|event| matches!(event, Event::GroupActivity { .. }));
++        assert_eq!(shown.count(), 2, "nor does the window hear of it again");
++
++        // Without an id: what it says tells it apart.
++        let bare = |by: &str, action: Action| {
++            let mut update = update(200, Some(by), action);
++            update.notification_id = None;
++            update
++        };
++        for _ in 0..2 {
++            receive(&mut worker, bare(BOB, remove(&[BOB]))).await;
++            // Learning a number between the two deliveries changes nothing.
++            worker.learn_lid("900000000000002", "15550000002");
++        }
++        assert_eq!(read(&worker, GROUP).len(), 3);
++        receive(&mut worker, bare(CY, remove(&[CY]))).await;
++        receive(&mut worker, bare(ADA, remove(&[CY]))).await;
++        assert_eq!(read(&worker, GROUP).len(), 5);
++    }
++
++    /// A line is for a group that is here: it makes no chat, and none comes
++    /// back after it was deleted.
++    #[tokio::test]
++    async fn no_line_makes_or_restores_a_chat() {
++        let (mut worker, events, _inbox, _wa) = worker();
++        receive(&mut worker, update(100, Some(BOB), remove(&[BOB]))).await;
++        assert!(worker.archive.chat(GROUP).unwrap().is_none());
++        assert!(read(&worker, GROUP).is_empty());
++
++        worker.archive.ensure_chat(GROUP, "Weekend plans").unwrap();
++        worker
++            .archive
++            .remove_chat_through(GROUP, 200, true)
++            .unwrap();
++        receive(&mut worker, update(300, Some(BOB), remove(&[BOB]))).await;
++        // Whoever was in it when it was made is no reason either.
++        let raw = NodeBuilder::new("create")
++            .children([NodeBuilder::new("group").build()])
++            .build();
++        receive(
++            &mut worker,
++            update(150, Some(ADA), Action::create().raw(raw).build()),
++        )
++        .await;
++        assert!(worker.archive.chat(GROUP).unwrap().is_none());
++        assert!(read(&worker, GROUP).is_empty());
++        assert!(
++            events
++                .try_iter()
++                .all(|event| !matches!(event, Event::GroupActivity { .. }))
++        );
++    }
++
++    /// Nothing is filed for a community's shell, nor for a person's photo.
++    #[tokio::test]
++    async fn only_a_group_with_a_transcript_takes_lines() {
++        let (mut worker, _events) = in_group();
++        worker
++            .archive
++            .set_group_community_meta(GROUP, None, true, false)
++            .unwrap();
++        receive(&mut worker, update(100, Some(BOB), remove(&[BOB]))).await;
++        assert!(read(&worker, GROUP).is_empty());
++        worker.archive.ensure_chat(PEER, "Friend").unwrap();
++        worker.file_group_photo(PEER, &photo(PEER, 100, None, Some("1")));
++        assert!(read(&worker, PEER).is_empty());
++    }
++
++    /// In a community's announcement group only its admins hear who comes
++    /// and goes, and nobody of a change of admins.
++    #[tokio::test]
++    async fn an_announcement_group_keeps_its_members_to_its_admins() {
++        for admin in [false, true] {
++            let (mut worker, events) = in_group();
++            let me = worker.me();
++            worker
++                .archive
++                .set_group_community_meta(GROUP, None, false, true)
++                .unwrap();
++            worker
++                .archive
++                .set_group_rights(GROUP, false, admin)
++                .unwrap();
++            receive(&mut worker, update(100, Some(ADA), add(&[BOB], None))).await;
++            receive(&mut worker, update(101, Some(BOB), remove(&[BOB]))).await;
++            let promoted = Action::promote().participants(members(&[&me])).build();
++            receive(&mut worker, update(102, Some(ADA), promoted)).await;
++            receive(&mut worker, update(103, Some(ADA), Action::Announce)).await;
++            let info = "Ada allowed only admins to send messages";
++            let members = ["Ada added Bob", "Bob left"];
++            let lines = read(&worker, GROUP);
++            if !admin {
++                assert_eq!(lines, [info]);
++                continue;
++            }
++            assert_eq!(lines, [members[0], members[1], info]);
++            // Shown to an admin, they are kept from who is one no longer.
++            worker
++                .archive
++                .set_group_rights(GROUP, false, false)
++                .unwrap();
++            events.try_iter().for_each(drop);
++            worker.emit_group_activity(GROUP);
++            assert_eq!(emitted(&events).len(), 1);
++        }
++    }
++
++    /// The lines of the last whole set handed to the window.
++    fn emitted(events: &Events) -> Vec<Line> {
++        events
++            .try_iter()
++            .filter_map(|event| match event {
++                Event::GroupActivity {
++                    chat,
++                    lines,
++                    whole: true,
++                } if chat == GROUP => Some(lines),
++                _ => None,
++            })
++            .last()
++            .unwrap_or_default()
++    }
++
++    /// A group that is new to us says who made it, when they did, and how
++    /// we came into it.
++    #[tokio::test]
++    async fn a_new_group_says_who_made_it() {
++        let me = worker().0.me();
++        let me = me.as_str();
++        let created = |creator: Option<&str>, reason: Option<&str>, kind: Option<&str>| {
++            let mut group = NodeBuilder::new("group").attr("creation", "50");
++            if let Some(creator) = creator {
++                group = group.attr("creator", creator);
++            }
++            let mut create = NodeBuilder::new("create").children([group.build()]);
++            if let Some(reason) = reason {
++                create = create.attr("reason", reason);
++            }
++            if let Some(kind) = kind {
++                create = create.attr("type", kind);
++            }
++            Action::create().raw(create.build()).build()
++        };
++        for (by, action, expected) in [
++            (
++                Some(BOB),
++                created(Some(ADA), None, None),
++                vec!["Ada created the group", "Bob added you"],
++            ),
++            (
++                Some(ADA),
++                created(None, None, Some("new")),
++                vec!["Ada created the group", "Ada added you"],
++            ),
++            (
++                Some(me),
++                created(Some(me), None, Some("new")),
++                vec!["You created the group"],
++            ),
++            (
++                None,
++                created(Some(ADA), Some("invite"), None),
++                vec!["Ada created the group", "You joined using an invite link"],
++            ),
++        ] {
++            let (mut worker, _events, _inbox, _wa) = worker();
++            let what = format!("{by:?} {action:?}");
++            receive(&mut worker, update(100, by, action.clone())).await;
++            assert_eq!(read(&worker, GROUP), expected, "{what}");
++            let lines = worker.archive.group_activity(GROUP, SHOWN).unwrap();
++            assert_eq!(lines[0].at, 50, "when it was made");
++            assert!(lines[1..].iter().all(|line| line.at == 100));
++            assert_eq!(
++                worker.archive.chat(GROUP).unwrap().unwrap().last_activity,
++                100,
++                "the line does not date the chat"
++            );
++            // Coming in once more, later: it was still created once.
++            receive(&mut worker, update(200, by, action)).await;
++            let again = read(&worker, GROUP);
++            let once = again.iter().filter(|line| line.contains("created"));
++            assert_eq!(once.count(), 1, "{what}");
++        }
++        // A community's announcement group greets its members otherwise.
++        let raw = NodeBuilder::new("create")
++            .children([NodeBuilder::new("group")
++                .attr("creator", ADA)
++                .children([NodeBuilder::new("default_sub_group").build()])
++                .build()])
++            .build();
++        let (mut worker, _events, _inbox, _wa) = worker();
++        let action = Action::create().raw(raw).build();
++        receive(&mut worker, update(100, Some(ADA), action)).await;
++        assert!(worker.archive.chat(GROUP).unwrap().is_some());
++        assert!(read(&worker, GROUP).is_empty());
++    }
++
++    fn photo(
++        chat: &str,
++        at: i64,
++        by: Option<&str>,
++        picture: Option<&str>,
++    ) -> wa_events::PictureUpdate {
++        wa_events::PictureUpdate::builder()
++            .jid(jid(chat))
++            .maybe_author(by.map(jid))
++            .timestamp(whatsapp_rust::wacore::time::from_secs(at).unwrap())
++            .removed(picture.is_none())
++            .maybe_picture_id(picture.map(str::to_owned))
++            .build()
++    }
++
++    /// The photo has a notification of its own, without an id.
++    #[tokio::test]
++    async fn a_new_photo_leaves_a_line() {
++        let (mut worker, _events) = in_group();
++        for update in [
++            photo(GROUP, 100, Some(ADA), Some("1")),
++            photo(GROUP, 100, Some(ADA), Some("1")),
++            photo(GROUP, 101, None, Some("2")),
++            photo(GROUP, 102, Some(BOB), None),
++        ] {
++            worker
++                .handle_wa_event(Arc::new(wa_events::Event::PictureUpdate(update)))
++                .await;
++        }
++        assert_eq!(
++            read(&worker, GROUP),
++            [
++                "Ada changed the group photo",
++                "The group photo was changed",
++                "Bob removed the group photo",
++            ]
++        );
++    }
++
++    /// A line is no message: it leaves the chat as it was, counts nowhere
++    /// and tells nobody but an open window.
++    #[tokio::test]
++    async fn a_line_does_not_count_as_a_message() {
++        let (mut worker, events) = in_group();
++        worker.archive.touch_activity(GROUP, 50).unwrap();
++        let chat = |worker: &Worker| format!("{:?}", worker.archive.chat(GROUP).unwrap());
++        let before = chat(&worker);
++        let added = update(100, Some(ADA), add(&[BOB], None));
++        worker.file_group_update(GROUP, &added).await;
++        worker.file_group_photo(GROUP, &photo(GROUP, 101, Some(ADA), Some("1")));
++        assert_eq!(chat(&worker), before);
++        assert_eq!(read(&worker, GROUP).len(), 2);
++        assert!(worker.archive.messages(GROUP, None, 50).unwrap().is_empty());
++        let heard: Vec<_> = events.try_iter().collect();
++        assert_eq!(heard.len(), 2, "{heard:?}");
++        assert!(heard.iter().all(|event| matches!(
++            event,
++            Event::GroupActivity { chat, lines, whole: false } if chat == GROUP && lines.len() == 1
++        )));
++    }
++
++    /// The window reads a chat's lines with its newest page, and not again
++    /// with the older ones.
++    #[tokio::test]
++    async fn the_newest_page_brings_the_lines() {
++        let (mut worker, events) = in_group();
++        receive(&mut worker, update(100, Some(BOB), remove(&[BOB]))).await;
++        events.try_iter().for_each(drop);
++        worker.send_page(&GROUP.to_owned(), None);
++        assert_eq!(emitted(&events).len(), 1);
++        worker.send_page(&GROUP.to_owned(), Some((100, "m1".to_owned())));
++        assert!(emitted(&events).is_empty());
++    }
++
++    /// They wait with everything else until it is known which chats are
++    /// locked.
++    #[tokio::test]
++    async fn lines_wait_for_the_locks() {
++        let (mut worker, events) = in_group();
++        receive(&mut worker, update(100, Some(BOB), remove(&[BOB]))).await;
++        events.try_iter().for_each(drop);
++        worker.privacy_ready = false;
++        worker.privacy_confirmed = false;
++        receive(&mut worker, update(101, Some(CY), remove(&[CY]))).await;
++        worker.send_page(&GROUP.to_owned(), None);
++        let early = events
++            .try_iter()
++            .any(|event| matches!(event, Event::GroupActivity { .. }));
++        assert!(!early);
++        worker.preferences_recovered(0, true, true);
++        assert_eq!(emitted(&events).len(), 2);
++    }
++
++    /// Someone filed under a privacy id goes by their number, and so by
++    /// their contact's name, once it is learned.
++    #[tokio::test]
++    async fn a_number_learned_later_names_the_line() {
++        let (mut worker, events) = in_group();
++        let bob = "900000000000002@lid";
++        receive(&mut worker, update(100, Some(bob), remove(&[bob]))).await;
++        receive(&mut worker, update(101, Some(ADA), Action::Announce)).await;
++        assert_eq!(read(&worker, GROUP)[0], format!("?{bob} left"));
++        events.try_iter().for_each(drop);
++        worker
++            .handle_command(Command::LearnNumbers(vec![(
++                "900000000000002".into(),
++                "15550000002".into(),
++            )]))
++            .await;
++        assert_eq!(read(&worker, GROUP)[0], "Bob left");
++        let lines = emitted(&events);
++        assert_eq!(lines.len(), 2);
++        assert_eq!(
++            lines[0].change,
++            Change::Left {
++                people: vec![Person {
++                    id: BOB.into(),
++                    name: None
++                }]
++            }
++        );
++    }
++}
+diff --git a/src/group_activity.rs b/src/group_activity.rs
+new file mode 100644
+index 0000000..65785fc
+--- /dev/null
++++ b/src/group_activity.rs
+@@ -0,0 +1,845 @@
++//! Patched build: group activity, the grey lines WhatsApp puts between a
++//! group's messages when someone joins, leaves, is added or removed, or
++//! changes the group.
++//!
++//! A line is not a message, and never becomes one here. It has a table of
++//! its own (`archive::group_activity`), reaches the window in an event of its
++//! own, and meets the messages only while the transcript is drawn
++//! (`ui::conversation::group_activity`). So nothing that counts, reads,
++//! searches, selects, dates or announces messages can take one for a message.
++
++use serde::{Deserialize, Serialize};
++
++use crate::i18n::{Locale, fill, gettext, ngettext};
++
++/// How many of a chat's newest lines the window gets.
++pub const SHOWN: usize = 1_000;
++
++/// How many names a line about more people than it can name still gives.
++const NAMED: usize = 2;
++
++/// Every character that ends a line, wherever the text is read.
++const LINE_BREAKS: [char; 7] = [
++    '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
++];
++
++/// Someone a line names.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Person {
++    /// Their chat id, by phone number when it is known.
++    pub id: String,
++    /// The name WhatsApp sent with the change, for someone not known here.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub name: Option<String>,
++}
++
++/// How someone came in by themselves.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(rename_all = "snake_case")]
++pub enum Way {
++    /// Through the group's invite link.
++    Link,
++    /// By accepting an invitation an admin sent them.
++    Invitation,
++    /// From the community the group belongs to.
++    Community,
++    /// WhatsApp did not say.
++    Unsaid,
++}
++
++/// What happened.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++#[serde(tag = "kind", rename_all = "snake_case")]
++pub enum Change {
++    Created,
++    Added {
++        people: Vec<Person>,
++    },
++    Removed {
++        people: Vec<Person>,
++    },
++    Left {
++        people: Vec<Person>,
++    },
++    Joined {
++        people: Vec<Person>,
++        way: Way,
++    },
++    /// This account became an admin, or no longer is one. WhatsApp shows
++    /// nobody else's.
++    Promoted,
++    Demoted,
++    Renamed {
++        name: String,
++    },
++    Photo {
++        removed: bool,
++    },
++    Description,
++    /// Only admins may send messages, or everyone again.
++    SendingLimited {
++        on: bool,
++    },
++    /// Only admins may edit the group's info, or everyone again.
++    EditingLimited {
++        on: bool,
++    },
++    LinkReset,
++    /// Admins approve new members, or no longer.
++    Approval {
++        on: bool,
++    },
++}
++
++impl Change {
++    /// The people it is about, for a change of who is in the group.
++    fn people(&self) -> Option<&[Person]> {
++        match self {
++            Self::Added { people }
++            | Self::Removed { people }
++            | Self::Left { people }
++            | Self::Joined { people, .. } => Some(people),
++            _ => None,
++        }
++    }
++
++    fn people_mut(&mut self) -> Option<&mut Vec<Person>> {
++        match self {
++            Self::Added { people }
++            | Self::Removed { people }
++            | Self::Left { people }
++            | Self::Joined { people, .. } => Some(people),
++            _ => None,
++        }
++    }
++
++    /// Whether it says who is in the group. WhatsApp keeps these from the
++    /// members of a community's announcement group.
++    pub fn is_membership(&self) -> bool {
++        self.people().is_some()
++    }
++
++    /// Whether `next` says the same of other people.
++    fn same_kind(&self, next: &Self) -> bool {
++        match (self, next) {
++            (Self::Added { .. }, Self::Added { .. })
++            | (Self::Removed { .. }, Self::Removed { .. })
++            | (Self::Left { .. }, Self::Left { .. }) => true,
++            (Self::Joined { way, .. }, Self::Joined { way: next, .. }) => way == next,
++            _ => false,
++        }
++    }
++}
++
++/// One line.
++#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
++pub struct Line {
++    /// When it happened, in Unix seconds. The archive keeps it in a column.
++    #[serde(skip)]
++    pub at: i64,
++    /// Who did it, when WhatsApp said.
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub by: Option<Person>,
++    #[serde(flatten)]
++    pub change: Change,
++}
++
++impl Line {
++    /// Everyone the line names.
++    pub fn everyone_mut(&mut self) -> impl Iterator<Item = &mut Person> {
++        self.by
++            .iter_mut()
++            .chain(self.change.people_mut().into_iter().flatten())
++    }
++
++    /// Tells someone who did it to themselves as what it was: whoever
++    /// removed themselves left, and whoever added themselves joined. Asked
++    /// again when a number is learned, which can show that two ids are one
++    /// person.
++    pub fn settle(&mut self) {
++        let (Some(by), Some([one])) = (&self.by, self.change.people()) else {
++            return;
++        };
++        let left = matches!(self.change, Change::Removed { .. });
++        if by.id != one.id || !(left || matches!(self.change, Change::Added { .. })) {
++            return;
++        }
++        let people = vec![Person {
++            id: by.id.clone(),
++            name: by.name.clone().or_else(|| one.name.clone()),
++        }];
++        self.by = None;
++        self.change = if left {
++            Change::Left { people }
++        } else {
++            Change::Joined {
++                people,
++                way: Way::Unsaid,
++            }
++        };
++    }
++
++    /// Takes the people of `next`, when both read as one line.
++    fn absorb(&mut self, next: &Self) -> bool {
++        let who = |line: &Self| line.by.as_ref().map(|person| person.id.clone());
++        if !self.change.same_kind(&next.change)
++            || who(self) != who(next)
++            || crate::util::day_key(self.at) != crate::util::day_key(next.at)
++        {
++            return false;
++        }
++        if let (Some(people), Some(more)) = (self.change.people_mut(), next.change.people()) {
++            for person in more {
++                if !people.iter().any(|known| known.id == person.id) {
++                    people.push(person.clone());
++                }
++            }
++        }
++        true
++    }
++}
++
++/// The lines as they are drawn, for lines with nothing else between them:
++/// the same change made to several people in a row, on one day, is one line,
++/// so a big group is not flooded.
++pub fn folded(lines: &[Line]) -> Vec<Line> {
++    let mut out: Vec<Line> = Vec::new();
++    for line in lines {
++        if !out.last_mut().is_some_and(|last| last.absorb(line)) {
++            out.push(line.clone());
++        }
++    }
++    out
++}
++
++/// Puts what the backend sent among a chat's lines: all of them when it read
++/// them again (`whole`), else new ones, each at its time.
++pub fn merge(kept: &mut Vec<Line>, lines: Vec<Line>, whole: bool) {
++    if whole {
++        *kept = lines;
++        return;
++    }
++    for line in lines {
++        let at = kept.partition_point(|known| known.at <= line.at);
++        kept.insert(at, line);
++    }
++}
++
++/// How `person` is called, as elsewhere in the window (`names`). Set apart
++/// from the sentence (`bidi::isolate`): an Arabic name that opens it would
++/// otherwise turn the whole line around, and "Ada added Bob" would read as
++/// Bob adding Ada.
++fn called(locale: Locale, person: &Person, names: &dyn Fn(&str, Option<&str>) -> String) -> String {
++    let sent = person.name.as_deref();
++    let number = |name: &&str| crate::model::is_number_only(name);
++    let name = names(&person.id, sent.filter(|name| !number(name)));
++    match sent.filter(number) {
++        // Someone known by a privacy id alone: the number WhatsApp masked
++        // for us says more than "Unknown".
++        Some(masked) if name == gettext(locale, "Unknown") => crate::bidi::isolate(masked),
++        _ => crate::bidi::isolate(&name),
++    }
++}
++
++/// Names `people` in a row: "Bob", "Bob and Cy", "Bob, Cy and 3 others". We
++/// come first, as `you`, and so are never one of the others.
++fn listed(
++    locale: Locale,
++    people: &[Person],
++    me: Option<&str>,
++    you: &str,
++    names: &dyn Fn(&str, Option<&str>) -> String,
++) -> String {
++    let is_me = |person: &&Person| me == Some(person.id.as_str());
++    let mut row: Vec<String> = people
++        .iter()
++        .filter(is_me)
++        .take(1)
++        .map(|_| you.to_owned())
++        .collect();
++    let others = people.iter().filter(|person| !is_me(person));
++    let total = row.len() + others.clone().count();
++    let shown = if total > NAMED + 1 { NAMED } else { total };
++    row.extend(
++        others
++            .take(shown - row.len().min(shown))
++            .map(|person| called(locale, person, names)),
++    );
++    if total > shown {
++        let left = u32::try_from(total - shown).unwrap_or(u32::MAX);
++        return fill(
++            &ngettext(
++                locale,
++                "{names} and {count} other",
++                "{names} and {count} others",
++                left,
++            ),
++            &[("names", &row.join(", ")), ("count", &left.to_string())],
++        );
++    }
++    match row.as_slice() {
++        [] => String::new(),
++        [one] => one.clone(),
++        [rest @ .., last] => fill(
++            &gettext(locale, "{names} and {last}"),
++            &[("names", &rest.join(", ")), ("last", last)],
++        ),
++    }
++}
++
++/// The words of a line, in one line. `names` gives a person's name as the
++/// rest of the window shows it, and "You" for `me`.
++pub fn said(
++    locale: Locale,
++    line: &Line,
++    me: Option<&str>,
++    names: &dyn Fn(&str, Option<&str>) -> String,
++) -> String {
++    let you = gettext(locale, "You");
++    let by = line.by.as_ref().map(|person| {
++        if me == Some(person.id.as_str()) {
++            you.clone().into_owned()
++        } else {
++            called(locale, person, names)
++        }
++    });
++    // With nobody named, the change is told without them.
++    let told = |active: std::borrow::Cow<'static, str>,
++                passive: std::borrow::Cow<'static, str>,
++                value: &str| match &by {
++        Some(name) => fill(&active, &[("name", name), ("value", value)]),
++        None => fill(&passive, &[("value", value)]),
++    };
++    let only_me = |people: &[Person]| {
++        !people.is_empty()
++            && people
++                .iter()
++                .all(|person| me.is_some_and(|me| me == person.id))
++    };
++    let several = |people: &[Person]| u32::try_from(people.len()).unwrap_or(u32::MAX);
++    // The people as the ones it happened to, and as the ones who did it.
++    let done_to = |people: &[Person]| {
++        let you = if by.is_some() {
++            gettext(locale, "you")
++        } else {
++            you.clone()
++        };
++        listed(locale, people, me, &you, names)
++    };
++    let doing = |people: &[Person]| listed(locale, people, me, &you, names);
++    let words = match &line.change {
++        Change::Created => told(
++            gettext(locale, "{name} created the group"),
++            gettext(locale, "The group was created"),
++            "",
++        ),
++        Change::Added { people } => told(
++            gettext(locale, "{name} added {value}"),
++            if only_me(people) {
++                gettext(locale, "You were added")
++            } else {
++                ngettext(
++                    locale,
++                    "{value} was added",
++                    "{value} were added",
++                    several(people),
++                )
++            },
++            &done_to(people),
++        ),
++        Change::Removed { people } => told(
++            gettext(locale, "{name} removed {value}"),
++            if only_me(people) {
++                gettext(locale, "You were removed")
++            } else {
++                ngettext(
++                    locale,
++                    "{value} was removed",
++                    "{value} were removed",
++                    several(people),
++                )
++            },
++            &done_to(people),
++        ),
++        Change::Left { people } => fill(
++            &gettext(locale, "{names} left"),
++            &[("names", &doing(people))],
++        ),
++        Change::Joined { people, way } => fill(
++            &match way {
++                Way::Link => gettext(locale, "{names} joined using an invite link"),
++                Way::Invitation => gettext(locale, "{names} accepted an invitation to join"),
++                Way::Community => gettext(locale, "{names} joined from the community"),
++                Way::Unsaid => gettext(locale, "{names} joined"),
++            },
++            &[("names", &doing(people))],
++        ),
++        Change::Promoted => gettext(locale, "You're now an admin").into_owned(),
++        Change::Demoted => gettext(locale, "You're no longer an admin").into_owned(),
++        Change::Renamed { name } => told(
++            gettext(locale, "{name} changed the group name to “{value}”"),
++            gettext(locale, "The group name was changed to “{value}”"),
++            &crate::bidi::isolate(name),
++        ),
++        Change::Photo { removed: false } => told(
++            gettext(locale, "{name} changed the group photo"),
++            gettext(locale, "The group photo was changed"),
++            "",
++        ),
++        Change::Photo { removed: true } => told(
++            gettext(locale, "{name} removed the group photo"),
++            gettext(locale, "The group photo was removed"),
++            "",
++        ),
++        Change::Description => told(
++            gettext(locale, "{name} changed the group description"),
++            gettext(locale, "The group description was changed"),
++            "",
++        ),
++        Change::SendingLimited { on: true } => told(
++            gettext(locale, "{name} allowed only admins to send messages"),
++            gettext(locale, "Only admins can send messages now"),
++            "",
++        ),
++        Change::SendingLimited { on: false } => told(
++            gettext(locale, "{name} allowed all members to send messages"),
++            gettext(locale, "All members can send messages now"),
++            "",
++        ),
++        Change::EditingLimited { on: true } => told(
++            gettext(locale, "{name} allowed only admins to edit the group info"),
++            gettext(locale, "Only admins can edit the group info now"),
++            "",
++        ),
++        Change::EditingLimited { on: false } => told(
++            gettext(locale, "{name} allowed all members to edit the group info"),
++            gettext(locale, "All members can edit the group info now"),
++            "",
++        ),
++        Change::LinkReset => told(
++            gettext(locale, "{name} reset the invite link"),
++            gettext(locale, "The invite link was reset"),
++            "",
++        ),
++        Change::Approval { on: true } => told(
++            gettext(locale, "{name} turned on admin approval for new members"),
++            gettext(locale, "Admins must approve new members now"),
++            "",
++        ),
++        Change::Approval { on: false } => told(
++            gettext(locale, "{name} turned off admin approval for new members"),
++            gettext(locale, "New members no longer need an admin's approval"),
++            "",
++        ),
++    };
++    // People pick their own names: a line break in one would read as another
++    // line, and in an export as someone's message.
++    words.replace(LINE_BREAKS, " ")
++}
++
++/// `text` without the marks that set names apart, for a file or a screen
++/// reader.
++pub fn plain(text: &str) -> String {
++    text.replace(['\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'], "")
++}
++
++#[cfg(test)]
++pub(crate) mod tests {
++    use super::*;
++
++    const ME: &str = "15550001111@s.whatsapp.net";
++    const ADA: &str = "15550002222@s.whatsapp.net";
++    const NOON: i64 = 1_790_000_000;
++
++    pub(crate) fn person(id: &str) -> Person {
++        Person {
++            id: id.to_owned(),
++            name: None,
++        }
++    }
++
++    pub(crate) fn line(at: i64, by: Option<&str>, change: Change) -> Line {
++        Line {
++            at,
++            by: by.map(person),
++            change,
++        }
++    }
++
++    fn people(ids: &[&str]) -> Vec<Person> {
++        ids.iter().map(|id| person(id)).collect()
++    }
++
++    fn joined(at: i64, id: &str, way: Way) -> Line {
++        line(
++            at,
++            None,
++            Change::Joined {
++                people: people(&[id]),
++                way,
++            },
++        )
++    }
++
++    fn left(at: i64, id: &str) -> Line {
++        line(
++            at,
++            None,
++            Change::Left {
++                people: people(&[id]),
++            },
++        )
++    }
++
++    /// Names as the window gives them: "You" for us, else the test's own.
++    fn names(id: &str, hint: Option<&str>) -> String {
++        match id {
++            ME => "You".into(),
++            ADA => "Ada".into(),
++            _ if id.ends_with("@lid") => {
++                hint.map_or_else(|| "Unknown".into(), |hint| format!("~{hint}"))
++            }
++            _ => id.to_owned(),
++        }
++    }
++
++    fn read(line: &Line) -> String {
++        plain(&said(Locale::English, line, Some(ME), &names))
++    }
++
++    /// Lines show until the switch is turned off, also for settings saved
++    /// before there was one.
++    #[test]
++    fn lines_show_by_default() {
++        use crate::settings::Settings;
++        assert!(Settings::default().group_activity);
++        let old: Settings = serde_json::from_str("{}").unwrap();
++        assert!(old.group_activity);
++        let off: Settings = serde_json::from_str(r#"{"group_activity":false}"#).unwrap();
++        assert!(!off.group_activity);
++    }
++
++    #[test]
++    fn every_change_reads_with_and_without_its_actor() {
++        let bob = || people(&["Bob"]);
++        for (change, by_ada, by_me, by_nobody) in [
++            (
++                Change::Created,
++                "Ada created the group",
++                "You created the group",
++                "The group was created",
++            ),
++            (
++                Change::Added { people: bob() },
++                "Ada added Bob",
++                "You added Bob",
++                "Bob was added",
++            ),
++            (
++                Change::Removed { people: bob() },
++                "Ada removed Bob",
++                "You removed Bob",
++                "Bob was removed",
++            ),
++            (
++                Change::Renamed {
++                    name: "Family".into(),
++                },
++                "Ada changed the group name to “Family”",
++                "You changed the group name to “Family”",
++                "The group name was changed to “Family”",
++            ),
++            (
++                Change::Photo { removed: false },
++                "Ada changed the group photo",
++                "You changed the group photo",
++                "The group photo was changed",
++            ),
++            (
++                Change::Photo { removed: true },
++                "Ada removed the group photo",
++                "You removed the group photo",
++                "The group photo was removed",
++            ),
++            (
++                Change::Description,
++                "Ada changed the group description",
++                "You changed the group description",
++                "The group description was changed",
++            ),
++            (
++                Change::SendingLimited { on: true },
++                "Ada allowed only admins to send messages",
++                "You allowed only admins to send messages",
++                "Only admins can send messages now",
++            ),
++            (
++                Change::SendingLimited { on: false },
++                "Ada allowed all members to send messages",
++                "You allowed all members to send messages",
++                "All members can send messages now",
++            ),
++            (
++                Change::EditingLimited { on: true },
++                "Ada allowed only admins to edit the group info",
++                "You allowed only admins to edit the group info",
++                "Only admins can edit the group info now",
++            ),
++            (
++                Change::EditingLimited { on: false },
++                "Ada allowed all members to edit the group info",
++                "You allowed all members to edit the group info",
++                "All members can edit the group info now",
++            ),
++            (
++                Change::LinkReset,
++                "Ada reset the invite link",
++                "You reset the invite link",
++                "The invite link was reset",
++            ),
++            (
++                Change::Approval { on: true },
++                "Ada turned on admin approval for new members",
++                "You turned on admin approval for new members",
++                "Admins must approve new members now",
++            ),
++            (
++                Change::Approval { on: false },
++                "Ada turned off admin approval for new members",
++                "You turned off admin approval for new members",
++                "New members no longer need an admin's approval",
++            ),
++        ] {
++            assert_eq!(read(&line(NOON, Some(ADA), change.clone())), by_ada);
++            assert_eq!(read(&line(NOON, Some(ME), change.clone())), by_me);
++            assert_eq!(read(&line(NOON, None, change)), by_nobody);
++        }
++        assert_eq!(
++            read(&line(NOON, None, Change::Promoted)),
++            "You're now an admin"
++        );
++        assert_eq!(
++            read(&line(NOON, None, Change::Demoted)),
++            "You're no longer an admin"
++        );
++    }
++
++    #[test]
++    fn comings_and_goings_say_how() {
++        for (way, said) in [
++            (Way::Link, "Bob joined using an invite link"),
++            (Way::Invitation, "Bob accepted an invitation to join"),
++            (Way::Community, "Bob joined from the community"),
++            (Way::Unsaid, "Bob joined"),
++        ] {
++            assert_eq!(read(&joined(NOON, "Bob", way)), said);
++        }
++        assert_eq!(read(&left(NOON, "Bob")), "Bob left");
++        assert_eq!(read(&left(NOON, ME)), "You left");
++    }
++
++    #[test]
++    fn a_name_with_a_line_break_stays_on_the_line() {
++        let who = "Bob\r\nCy\u{2028}Dee\u{85}Eve";
++        assert_eq!(read(&left(NOON, who)), "Bob  Cy Dee Eve left");
++        let name = "Family\nfriends".into();
++        assert_eq!(
++            read(&line(NOON, Some(who), Change::Renamed { name })),
++            "Bob  Cy Dee Eve changed the group name to “Family friends”"
++        );
++    }
++
++    /// Only one person can have done it to themselves, and only coming in
++    /// and going out read otherwise then.
++    #[test]
++    fn someone_who_did_it_to_themselves_left_or_joined() {
++        let settled = |by, change| {
++            let mut line = line(NOON, by, change);
++            line.settle();
++            read(&line)
++        };
++        let removed = |ids| Change::Removed {
++            people: people(ids),
++        };
++        let added = |ids| Change::Added {
++            people: people(ids),
++        };
++        assert_eq!(settled(Some(ADA), removed(&[ADA])), "Ada left");
++        assert_eq!(settled(Some(ADA), added(&[ADA])), "Ada joined");
++        assert_eq!(settled(Some(ADA), removed(&["Bob"])), "Ada removed Bob");
++        assert_eq!(settled(Some(ADA), added(&["Bob"])), "Ada added Bob");
++        assert_eq!(
++            settled(Some(ADA), removed(&[ADA, "Bob"])),
++            "Ada removed Ada and Bob"
++        );
++        assert_eq!(settled(None, removed(&["Bob"])), "Bob was removed");
++        assert_eq!(settled(Some(ADA), Change::Created), "Ada created the group");
++    }
++
++    #[test]
++    fn we_are_you_wherever_we_stand() {
++        let added = |by, ids: &[&str]| {
++            read(&line(
++                NOON,
++                by,
++                Change::Added {
++                    people: people(ids),
++                },
++            ))
++        };
++        assert_eq!(added(Some(ADA), &[ME]), "Ada added you");
++        assert_eq!(added(Some(ADA), &["Bob", ME]), "Ada added you and Bob");
++        assert_eq!(added(None, &[ME]), "You were added");
++        assert_eq!(added(None, &["Bob", ME]), "You and Bob were added");
++        let removed = line(
++            NOON,
++            None,
++            Change::Removed {
++                people: people(&[ME]),
++            },
++        );
++        assert_eq!(read(&removed), "You were removed");
++    }
++
++    #[test]
++    fn a_line_about_many_people_names_a_few() {
++        let added = |ids: &[&str]| {
++            read(&line(
++                NOON,
++                Some(ADA),
++                Change::Added {
++                    people: people(ids),
++                },
++            ))
++        };
++        assert_eq!(added(&["Bob", "Cy"]), "Ada added Bob and Cy");
++        assert_eq!(added(&["Bob", "Cy", "Dee"]), "Ada added Bob, Cy and Dee");
++        assert_eq!(
++            added(&["Bob", "Cy", "Dee", "Eve"]),
++            "Ada added Bob, Cy and 2 others"
++        );
++        assert_eq!(
++            added(&["Bob", "Cy", "Dee", "Eve", "Fay"]),
++            "Ada added Bob, Cy and 3 others"
++        );
++        // Ours is never one of the names left out.
++        assert_eq!(
++            added(&["Bob", "Cy", "Dee", "Eve", ME]),
++            "Ada added you, Bob and 3 others"
++        );
++    }
++
++    /// Someone known only by a privacy id goes by the name WhatsApp sent:
++    /// a profile name as elsewhere, a masked number as it came.
++    #[test]
++    fn someone_unknown_goes_by_what_whatsapp_sent() {
++        let left = |name: Option<&str>| {
++            read(&line(
++                NOON,
++                None,
++                Change::Left {
++                    people: vec![Person {
++                        id: "200000000000001@lid".into(),
++                        name: name.map(str::to_owned),
++                    }],
++                },
++            ))
++        };
++        assert_eq!(left(Some("Grace")), "~Grace left");
++        assert_eq!(
++            left(Some("+55\u{2219}\u{2219}\u{2219}\u{2219}79")),
++            "+55\u{2219}\u{2219}\u{2219}\u{2219}79 left"
++        );
++        assert_eq!(left(None), "Unknown left");
++    }
++
++    /// An Arabic name does not set the direction of an English line, which
++    /// would swap who added whom.
++    #[test]
++    fn a_right_to_left_name_leaves_the_line_its_direction() {
++        let line = line(
++            NOON,
++            Some("عادل"),
++            Change::Added {
++                people: people(&["Bob"]),
++            },
++        );
++        let said = said(Locale::English, &line, Some(ME), &names);
++        assert_eq!(said, "\u{2068}عادل\u{2069} added \u{2068}Bob\u{2069}");
++        assert_eq!(plain(&said), "عادل added Bob");
++        assert!(!crate::bidi::base_rtl(&said));
++    }
++
++    #[test]
++    fn the_same_change_in_a_row_is_one_line() {
++        let lines = [
++            joined(NOON, ADA, Way::Link),
++            joined(NOON + 5, "Bob", Way::Link),
++            // The same person twice counts once.
++            joined(NOON + 6, "Bob", Way::Link),
++            joined(NOON + 60, "Cy", Way::Link),
++            joined(NOON + 61, "Dee", Way::Link),
++            joined(NOON + 62, "Eve", Way::Link),
++            joined(NOON + 63, "Fay", Way::Link),
++            left(NOON + 70, "Cy"),
++            left(NOON + 71, "Dee"),
++            joined(NOON + 80, "Gus", Way::Community),
++            joined(NOON + 90, "Hal", Way::Link),
++        ];
++        let told: Vec<_> = folded(&lines).iter().map(read).collect();
++        assert_eq!(
++            told,
++            [
++                "Ada, Bob and 4 others joined using an invite link",
++                "Cy and Dee left",
++                "Gus joined from the community",
++                "Hal joined using an invite link",
++            ]
++        );
++    }
++
++    #[test]
++    fn a_fold_keeps_to_one_actor_one_day_and_one_kind() {
++        let added = |at, by, who: &str| {
++            line(
++                at,
++                by,
++                Change::Added {
++                    people: people(&[who]),
++                },
++            )
++        };
++        let day = 24 * 60 * 60;
++        let lines = [
++            added(NOON, Some(ADA), "Bob"),
++            added(NOON + 1, Some(ADA), "Cy"),
++            added(NOON + 2, Some(ME), "Dee"),
++            added(NOON + 3, None, "Eve"),
++            added(NOON + day, None, "Fay"),
++        ];
++        let told: Vec<_> = folded(&lines).iter().map(read).collect();
++        assert_eq!(
++            told,
++            [
++                "Ada added Bob and Cy",
++                "You added Dee",
++                "Eve was added",
++                "Fay was added",
++            ]
++        );
++        // Changes of the group itself never fold.
++        let photo = line(NOON, Some(ADA), Change::Photo { removed: false });
++        assert_eq!(folded(&[photo.clone(), photo]).len(), 2);
++    }
++
++    #[test]
++    fn new_lines_go_to_their_time() {
++        let mut kept = vec![left(100, "a"), left(300, "c")];
++        merge(&mut kept, vec![left(200, "b"), left(300, "d")], false);
++        let at: Vec<_> = kept.iter().map(|line| line.at).collect();
++        assert_eq!(at, [100, 200, 300, 300]);
++        assert_eq!(read(&kept[3]), "d left", "after the one already there");
++        merge(&mut kept, vec![left(50, "z")], true);
++        assert_eq!(kept, [left(50, "z")]);
++    }
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 114016d..ad0ff78 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -30,6 +30,8 @@ pub mod diagnostics;
+ pub mod downloaded;
+ pub mod emoji;
+ pub mod geo;
++// Patched build.
++pub mod group_activity;
+ pub mod group_admin;
+ pub mod group_mentions;
+ pub mod group_reads;
+diff --git a/src/settings.rs b/src/settings.rs
+index 5196d2a..00b9cbd 100644
+--- a/src/settings.rs
++++ b/src/settings.rs
+@@ -575,6 +575,9 @@ pub struct Settings {
+     /// ZapFastX: whether mentions and replies notify from muted groups.
+     #[serde(deserialize_with = "known_or_default")]
+     pub muted_mentions: MutedMentions,
++    /// ZapFastX: show who joined or left a group, and what changed about it,
++    /// between its messages (see `crate::group_activity`).
++    pub group_activity: bool,
+     /// ZapFastX: with read receipts off, a reply sends the read receipts for
+     /// what it answers (see `App::reads_on_reply`).
+     pub receipts_on_reply: bool,
+@@ -827,6 +830,7 @@ impl Default for Settings {
+             send_group_receipts: true,
+             cover_deleted: false,
+             muted_mentions: MutedMentions::default(),
++            group_activity: true,
+             receipts_on_reply: false,
+             wallpaper_color: WallpaperColor::Theme,
+             dark_wallpaper_color: WallpaperColor::Theme,
+diff --git a/src/ui/conversation.rs b/src/ui/conversation.rs
+index ace55bf..431afa9 100644
+--- a/src/ui/conversation.rs
++++ b/src/ui/conversation.rs
+@@ -23,6 +23,9 @@ use crate::settings::{ScreenPrivacy, ScreenPrivacyWhat};
+ use crate::theme::{self, Icon, Palette};
+ use crate::wallpaper;
+ 
++// Patched build: see `crate::group_activity`.
++mod group_activity;
++
+ use super::focus::{self, Stop, TabStop};
+ use super::widgets;
+ 
+@@ -4165,6 +4168,9 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                     // row it belongs to carries its height.
+                     let notices = pin_notices_in_time_order(view.pin_notices);
+                     let mut placed = 0;
++                    // Patched build: the group's activity, placed the same way.
++                    let mut activity =
++                        group_activity::Lines::of(&conversation, app.settings.group_activity);
+                     // Rows within a few viewports of the screen are laid out
+                     // and their height remembered, so scrolling finds them
+                     // measured before they show.
+@@ -4211,9 +4217,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                             day_separator_top = before + 8.0;
+                         }
+                         let here = notices_above(&notices[placed..], message.timestamp);
++                        // Patched build.
++                        let lines = activity.above(message.timestamp);
+                         let known = rows.get(&message.id).copied();
+                         let height = known.map_or_else(
+-                            || estimated_height(message, layout_width, new_day, here),
++                            || {
++                                let here = here + group_activity::count(lines);
++                                estimated_height(message, layout_width, new_day, here)
++                            },
+                             |row| row.height,
+                         );
+                         // A pass redone after the offset followed rows that
+@@ -4306,6 +4317,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                         let row = ui.scope_builder(
+                             if hidden { builder.invisible() } else { builder },
+                             |ui| {
++                                // Patched build.
++                                if group_activity::show_earlier_days(
++                                    ui, &view, lines, previous, message,
++                                ) {
++                                    day_separator_top = ui.cursor().top() + 8.0;
++                                }
+                                 if new_day {
+                                     ui.add_space(8.0);
+                                     ui.vertical_centered(|ui| {
+@@ -4324,6 +4341,11 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                                     pin_notice(ui, &palette, view.locale, view.names_or, notice);
+                                     placed += 1;
+                                 }
++                                // Patched build: a line also ends the run of
++                                // bubbles before it.
++                                group_activity::show_same_day(ui, &view, lines, message);
++                                let new_day = new_day || !lines.is_empty();
++                                let run = activity.run(&conversation.messages, index);
+                                 if let Some((id, count, placed)) = &divider
+                                     && row_contains(id)
+                                 {
+@@ -4364,12 +4386,12 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                                 {
+                                     shows_sender_pictures(chat)
+                                         && !message.from_me
+-                                        && last_of_run(&conversation.messages, index)
++                                        && last_of_run(run, index)
+                                 } else {
+                                     show_sender
+                                 };
+                                 let tailed = if palette.bubbles == theme::BubbleStyle::Messages {
+-                                    last_bubble_of_run(&palette, &conversation.messages, index)
++                                    last_bubble_of_run(&palette, run, index)
+                                 } else {
+                                     first_in_run
+                                 };
+@@ -4761,6 +4783,8 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                                             .to_owned()
+                                     })
+                                 })
++                                // Patched build.
++                                .chain(group_activity::spoken(&view, lines))
+                                 .collect();
+                             let unread = divider.as_ref().is_some_and(|(id, ..)| row_contains(id));
+                             let quoted = members.iter().find_map(|member| member.quoted.as_ref());
+@@ -4894,6 +4918,14 @@ fn messages(app: &mut App, ui: &mut egui::Ui, chat: &Chat, under: f32) {
+                             pin_notice(ui, &palette, view.locale, view.names_or, notice);
+                         });
+                     }
++                    // Patched build: so does the group's activity since.
++                    let lines = activity.rest();
++                    if !lines.is_empty() {
++                        let rect = view_rect(ui);
++                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
++                            group_activity::show(ui, &view, lines, previous);
++                        });
++                    }
+                     if !typing.is_empty() {
+                         let rect = view_rect(ui);
+                         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+@@ -17132,7 +17164,7 @@ END:VCARD"
+ 
+     /// Runs `check` with a still view of one plain chat, as a footer test
+     /// needs one to paint into.
+-    fn with_still_view(check: impl FnOnce(&View<'_>)) {
++    pub(super) fn with_still_view(check: impl FnOnce(&View<'_>)) {
+         with_connected_view(false, check);
+     }
+ 
+diff --git a/src/ui/conversation/group_activity.rs b/src/ui/conversation/group_activity.rs
+new file mode 100644
+index 0000000..74510fc
+--- /dev/null
++++ b/src/ui/conversation/group_activity.rs
+@@ -0,0 +1,631 @@
++//! Patched build: draws a group's activity between its messages (see
++//! `crate::group_activity`), as the pin notices are: each line sits above the
++//! first message after it, in that message's row, and what came after the
++//! last message ends the transcript. Older lines wait for the older messages
++//! around them to load.
++
++use fastframe_ui::paint;
++
++use super::*;
++use crate::group_activity::{Line, folded, plain, said};
++
++/// Room between a line's words and the edge of its chip.
++const PADDING: Vec2 = vec2(10.0, 5.0);
++/// How wide a line may grow before it wraps, as a bubble.
++const MAX_WIDTH: f32 = 560.0;
++
++/// The lines still to place while a transcript is drawn, in time order.
++pub(super) struct Lines<'a> {
++    left: &'a [Line],
++}
++
++impl<'a> Lines<'a> {
++    /// `shown` follows Settings → Chats → Group activity. The lines are kept
++    /// while it is off.
++    pub(super) fn of(conversation: &'a Conversation, shown: bool) -> Self {
++        let lines = &conversation.group_activity[..];
++        // Lines from before the oldest message loaded belong among messages
++        // that are still in the archive.
++        let first = match conversation.messages.first() {
++            _ if !shown => lines.len(),
++            _ if conversation.complete => 0,
++            Some(oldest) => lines.partition_point(|line| line.at < oldest.timestamp),
++            None => lines.len(),
++        };
++        Self {
++            left: &lines[first..],
++        }
++    }
++
++    /// Takes the lines that sit above a message sent at `timestamp`.
++    pub(super) fn above(&mut self, timestamp: i64) -> &'a [Line] {
++        let count = self.left.partition_point(|line| line.at <= timestamp);
++        let (above, left) = self.left.split_at(count);
++        self.left = left;
++        above
++    }
++
++    /// Takes the lines after the last message.
++    pub(super) fn rest(&mut self) -> &'a [Line] {
++        std::mem::take(&mut self.left)
++    }
++
++    /// `messages` up to `index` when a line follows that message: the line
++    /// ends the run of bubbles, as any other notice does.
++    pub(super) fn run<'m>(&self, messages: &'m [Message], index: usize) -> &'m [Message] {
++        match (self.left.first(), messages.get(index + 1)) {
++            (Some(line), Some(next)) if line.at <= next.timestamp => &messages[..=index],
++            _ => messages,
++        }
++    }
++}
++
++/// How many of `lines` happened on a day before the message's.
++fn earlier_days(lines: &[Line], message: &Message) -> usize {
++    let day = crate::util::day_key(message.timestamp);
++    lines
++        .iter()
++        .take_while(|line| crate::util::day_key(line.at) != day)
++        .count()
++}
++
++/// Draws the lines from before `message`'s day, which go above its date.
++/// Says whether there were any.
++pub(super) fn show_earlier_days(
++    ui: &mut egui::Ui,
++    view: &View<'_>,
++    lines: &[Line],
++    previous: Option<&Message>,
++    message: &Message,
++) -> bool {
++    let lines = &lines[..earlier_days(lines, message)];
++    show(ui, view, lines, previous);
++    !lines.is_empty()
++}
++
++/// Draws the lines from `message`'s own day, which go under its date.
++pub(super) fn show_same_day(ui: &mut egui::Ui, view: &View<'_>, lines: &[Line], message: &Message) {
++    show(
++        ui,
++        view,
++        &lines[earlier_days(lines, message)..],
++        Some(message),
++    );
++}
++
++/// Draws `lines` one under the other, with a date wherever they leave the
++/// day of the message `beside` them.
++pub(super) fn show(ui: &mut egui::Ui, view: &View<'_>, lines: &[Line], beside: Option<&Message>) {
++    let mut day = beside.map(|message| crate::util::day_key(message.timestamp));
++    for line in folded(lines) {
++        let own = Some(crate::util::day_key(line.at));
++        if day != own {
++            day = own;
++            // Spaced as the date above a message.
++            ui.add_space(8.0);
++            ui.vertical_centered(|ui| {
++                let date = crate::util::day_label(view.locale, line.at);
++                widgets::chip(ui, &view.palette, &date);
++            });
++            ui.add_space(4.0);
++        }
++        chip(ui, view, &said(view.locale, &line, view.me, view.names_or));
++    }
++}
++
++/// What a screen reader hears of the lines a message's row draws above it.
++pub(super) fn spoken(view: &View<'_>, lines: &[Line]) -> Vec<String> {
++    let names = |id: &str, hint: Option<&str>| {
++        crate::a11y::without_push_marker(&(view.names_or)(id, hint)).to_owned()
++    };
++    folded(lines)
++        .iter()
++        .map(|line| plain(&said(view.locale, line, view.me, &names)))
++        .collect()
++}
++
++/// How many notices the lines take in a row not laid out yet.
++pub(super) fn count(lines: &[Line]) -> usize {
++    folded(lines).len()
++}
++
++/// One line: a centred chip like the other notices', which wraps, since it
++/// can hold several names or a group's. Screen privacy covers it with the
++/// other names until the pointer is on it.
++fn chip(ui: &mut egui::Ui, view: &View<'_>, text: &str) -> egui::Response {
++    let palette = &view.palette;
++    ui.vertical_centered(|ui| {
++        let width = ui.available_width().min(MAX_WIDTH) - 2.0 * PADDING.x;
++        let words = widgets::paragraph(
++            ui,
++            text,
++            theme::medium(12.0),
++            palette.secondary,
++            width.max(1.0),
++            Align::Center,
++        )
++        .with_accessible_text(plain(text));
++        let (rect, response) = ui.allocate_exact_size(words.size() + 2.0 * PADDING, Sense::hover());
++        if ui.is_rect_visible(rect) {
++            plate(ui, palette, rect);
++            let mut inside = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(PADDING)));
++            words.show(&mut inside, palette.secondary);
++            if view
++                .screen_privacy
++                .hides(ScreenPrivacyWhat::Name, ui.rect_contains_pointer(rect))
++            {
++                widgets::privacy_cover(ui, rect, palette.surface_hover, 10.0);
++            }
++        }
++        response
++    })
++    .inner
++}
++
++/// The background of a notice, as `widgets::chip` paints it behind its one
++/// line.
++fn plate(ui: &egui::Ui, palette: &Palette, rect: Rect) {
++    // A pill, until more lines make its ends too round.
++    let radius = CornerRadius::from((rect.height() / 2.0).min(14.0));
++    if palette.vibrant() {
++        ui.painter().rect_filled(rect, radius, palette.glass());
++        ui.painter()
++            .rect_stroke(rect, radius, palette.glass_edge(), egui::StrokeKind::Inside);
++        return;
++    }
++    let fill = if palette.dark {
++        palette.panel.lerp_to_gamma(palette.bubble_in, 0.5)
++    } else {
++        palette.panel
++    };
++    paint::raised_rect(
++        ui.painter(),
++        rect,
++        radius,
++        fill,
++        palette.bubble_shadow(),
++        palette.raised_edge(fill),
++    );
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::group_activity::Change;
++    use crate::group_activity::tests::{line, person};
++    use crate::i18n::Locale;
++
++    const GROUP: &str = "120363000000000501@g.us";
++    const NOON: i64 = 1_790_000_000;
++    const DAY: i64 = 24 * 60 * 60;
++
++    fn left(at: i64, who: &str) -> Line {
++        let people = vec![person(who)];
++        line(at, None, Change::Left { people })
++    }
++
++    fn renamed(at: i64, name: &str) -> Line {
++        line(at, Some("Ada"), Change::Renamed { name: name.into() })
++    }
++
++    fn message(id: &str, timestamp: i64) -> Message {
++        Message {
++            id: id.into(),
++            chat: GROUP.into(),
++            sender: "Ada".into(),
++            sender_name: None,
++            from_me: false,
++            timestamp,
++            content: Content::text(id),
++            status: Delivery::None,
++            delivered_at: None,
++            read_at: None,
++            quoted: None,
++            reactions: Vec::new(),
++            edited: false,
++            mentions: Vec::new(),
++            forwarded: false,
++            thumbnail: None,
++            history_order: None,
++        }
++    }
++
++    /// A group on screen, whose members go by their ids.
++    struct Screen {
++        _directory: tempfile::TempDir,
++        ctx: egui::Context,
++        app: App,
++        size: Vec2,
++        pointer: Option<egui::Pos2>,
++    }
++
++    /// One piece of text as drawn, inside what the list shows.
++    #[derive(Clone, Debug)]
++    struct Drawn {
++        text: String,
++        rect: Rect,
++        rows: usize,
++        /// Whether something opaque was painted over it afterwards.
++        covered: bool,
++    }
++
++    fn collect(shape: &egui::Shape, clip: Rect, out: &mut Vec<Drawn>) {
++        match shape {
++            egui::Shape::Vec(shapes) => {
++                for shape in shapes {
++                    collect(shape, clip, out);
++                }
++            }
++            egui::Shape::Text(text) => {
++                let rect = text.galley.rect.translate(text.pos.to_vec2());
++                if clip.intersects(rect) {
++                    out.push(Drawn {
++                        text: plain(text.galley.text()),
++                        rect,
++                        rows: text.galley.rows.len(),
++                        covered: false,
++                    });
++                }
++            }
++            egui::Shape::Rect(over) if over.fill.a() > 200 => {
++                for drawn in out.iter_mut() {
++                    drawn.covered |= over.rect.contains_rect(drawn.rect);
++                }
++            }
++            _ => {}
++        }
++    }
++
++    impl Screen {
++        fn new(messages: Vec<Message>, lines: Vec<Line>) -> Self {
++            let directory = tempfile::tempdir().unwrap();
++            let (mut app, _events) = App::headless(
++                crate::paths::AppDirs::under(directory.path()),
++                crate::settings::Settings::default(),
++            );
++            for name in ["Ada", "Bob", "Cy", "Dee", "Eve", "Fay"] {
++                app.contacts.insert(
++                    name.into(),
++                    crate::model::Contact {
++                        id: name.into(),
++                        full_name: Some(name.into()),
++                        ..Default::default()
++                    },
++                );
++            }
++            app.chats.push(Chat::new(GROUP.into(), "Group".into()));
++            app.conversations.insert(
++                GROUP.into(),
++                Conversation {
++                    messages,
++                    complete: true,
++                    requested: true,
++                    phone_exhausted: true,
++                    group_activity: lines,
++                    ..Default::default()
++                },
++            );
++            app.open_chat = Some(GROUP.into());
++            app.scroll_to_bottom = true;
++            app.at_bottom = true;
++            let ctx = egui::Context::default();
++            crate::theme::install(&ctx);
++            Self {
++                _directory: directory,
++                ctx,
++                app,
++                size: vec2(700.0, 900.0),
++                pointer: None,
++            }
++        }
++
++        /// Everything the transcript writes, from the top down, once it has
++        /// settled.
++        fn draw(&mut self) -> Vec<Drawn> {
++            let chat = self.app.chats[0].clone();
++            let mut drawn = Vec::new();
++            for frame in 0..4 {
++                let events = self
++                    .pointer
++                    .map(egui::Event::PointerMoved)
++                    .into_iter()
++                    .collect();
++                let input = egui::RawInput {
++                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
++                    time: Some(f64::from(frame)),
++                    events,
++                    ..Default::default()
++                };
++                let app = &mut self.app;
++                let mut output = self.ctx.run_ui(input, |ui| {
++                    super::super::messages(app, ui, &chat, 0.0);
++                });
++                output.textures_delta.clear();
++                drawn.clear();
++                for shape in &output.shapes {
++                    collect(&shape.shape, shape.clip_rect, &mut drawn);
++                }
++            }
++            drawn.sort_by(|a, b| a.rect.top().total_cmp(&b.rect.top()));
++            drawn
++        }
++
++        /// The texts among `wanted`, in the order they are drawn.
++        fn order(&mut self, wanted: &[&str]) -> Vec<String> {
++            self.draw()
++                .into_iter()
++                .map(|drawn| drawn.text)
++                .filter(|text| wanted.contains(&text.as_str()))
++                .collect()
++        }
++
++        fn find(&mut self, text: &str) -> Drawn {
++            let drawn = self.draw();
++            drawn
++                .iter()
++                .find(|drawn| drawn.text == text)
++                .cloned()
++                .unwrap_or_else(|| panic!("{text:?} is not among {drawn:?}"))
++        }
++    }
++
++    fn date(at: i64) -> String {
++        crate::util::day_label(Locale::English, at)
++    }
++
++    /// Each line is drawn between the messages it happened between, and a
++    /// day with nothing but lines gets its date.
++    #[test]
++    fn lines_sit_among_the_messages_by_time() {
++        let mut screen = Screen::new(
++            vec![message("first", NOON), message("second", NOON + 3 * DAY)],
++            vec![
++                line(NOON - 2 * DAY, None, Change::Created),
++                left(NOON + 10, "Bob"),
++                left(NOON + DAY, "Cy"),
++                left(NOON + 3 * DAY - 60, "Dee"),
++                left(NOON + 3 * DAY + 60, "Eve"),
++                left(NOON + 4 * DAY, "Fay"),
++            ],
++        );
++        let expected = [
++            date(NOON - 2 * DAY),
++            "The group was created".into(),
++            date(NOON),
++            "first".into(),
++            "Bob left".into(),
++            date(NOON + DAY),
++            "Cy left".into(),
++            date(NOON + 3 * DAY),
++            "Dee left".into(),
++            "second".into(),
++            "Eve left".into(),
++            date(NOON + 4 * DAY),
++            "Fay left".into(),
++        ];
++        let wanted: Vec<&str> = expected.iter().map(String::as_str).collect();
++        assert_eq!(screen.order(&wanted), expected);
++    }
++
++    #[test]
++    fn a_group_with_nothing_but_lines_shows_them() {
++        let mut screen = Screen::new(
++            Vec::new(),
++            vec![
++                line(NOON, Some("Ada"), Change::Created),
++                left(NOON + 60, "Bob"),
++            ],
++        );
++        let day = date(NOON);
++        assert_eq!(
++            screen.order(&[&day, "Ada created the group", "Bob left"]),
++            [&day, "Ada created the group", "Bob left"]
++        );
++    }
++
++    /// Lines in a row read as one, until a message stands between them.
++    #[test]
++    fn a_message_between_two_lines_keeps_them_apart() {
++        let lines = || vec![left(NOON + 1, "Bob"), left(NOON + 3, "Cy")];
++        let wanted = ["Bob and Cy left", "Bob left", "between", "Cy left"];
++        let mut screen = Screen::new(vec![message("first", NOON)], lines());
++        assert_eq!(screen.order(&wanted), ["Bob and Cy left"]);
++        let mut screen = Screen::new(
++            vec![message("first", NOON), message("between", NOON + 2)],
++            lines(),
++        );
++        assert_eq!(screen.order(&wanted), ["Bob left", "between", "Cy left"]);
++    }
++
++    /// The switch hides the lines at once and shows them again at once, and
++    /// off, the transcript is as it is without any.
++    #[test]
++    fn the_switch_hides_and_shows_the_lines() {
++        let messages = || vec![message("first", NOON), message("second", NOON + DAY)];
++        let all = |screen: &mut Screen| -> Vec<(String, Rect)> {
++            let drawn = screen.draw().into_iter();
++            drawn.map(|drawn| (drawn.text, drawn.rect)).collect()
++        };
++        let mut screen = Screen::new(messages(), vec![left(NOON + 5, "Bob")]);
++        assert_eq!(screen.order(&["Bob left"]), ["Bob left"], "on by default");
++        screen.app.settings.group_activity = false;
++        let without = all(&mut Screen::new(messages(), Vec::new()));
++        assert_eq!(all(&mut screen), without);
++        screen.app.settings.group_activity = true;
++        assert_eq!(screen.order(&["Bob left"]), ["Bob left"]);
++    }
++
++    /// Until the older messages around them load, lines from before the
++    /// oldest one are not piled on top of it.
++    #[test]
++    fn older_lines_wait_for_the_older_messages() {
++        let wanted = ["Bob left", "older", "Cy left", "first"];
++        let mut screen = Screen::new(
++            vec![message("first", NOON)],
++            vec![left(NOON - 30, "Bob"), left(NOON - 10, "Cy")],
++        );
++        screen.app.conversations.get_mut(GROUP).unwrap().complete = false;
++        // On its way, so that the list does not ask for it here.
++        screen
++            .app
++            .conversations
++            .get_mut(GROUP)
++            .unwrap()
++            .loading_older = true;
++        assert_eq!(screen.order(&wanted), ["first"]);
++        let conversation = screen.app.conversations.get_mut(GROUP).unwrap();
++        conversation.messages.insert(0, message("older", NOON - 20));
++        conversation.complete = true;
++        conversation.loading_older = false;
++        assert_eq!(
++            screen.order(&wanted),
++            ["Bob left", "older", "Cy left", "first"]
++        );
++    }
++
++    /// Rows far from the view are skipped, and so are their lines: none
++    /// turn up above the first row that is drawn.
++    #[test]
++    fn lines_of_skipped_rows_stay_with_them() {
++        let messages = (0..400)
++            .map(|index| message(&format!("m{index}"), NOON + index * 10))
++            .collect();
++        let who = ["Bob", "Cy", "Dee"];
++        let lines = (0..400)
++            .map(|index| left(NOON + index * 10 + 5, who[index as usize % 3]))
++            .collect();
++        let mut screen = Screen::new(messages, lines);
++        let drawn = screen.draw();
++        let mut run = 0;
++        let mut rows = 0;
++        for text in drawn.iter().map(|drawn| drawn.text.as_str()) {
++            if text.ends_with(" left") {
++                run += 1;
++                assert_eq!(run, 1, "{text:?} follows another line");
++            } else if text.starts_with('m') {
++                run = 0;
++                rows += 1;
++            }
++        }
++        assert!(rows > 5, "{rows} rows are drawn");
++        assert_eq!(drawn.last().unwrap().text, "Bob left", "at the end");
++    }
++
++    /// Someone reading the newest messages sees a new line come in under
++    /// them, as they would a message.
++    #[test]
++    fn a_new_line_shows_at_the_bottom() {
++        let messages = (0..60)
++            .map(|index| message(&format!("m{index}"), NOON + index))
++            .collect();
++        let mut screen = Screen::new(messages, Vec::new());
++        screen.find("m59");
++        let conversation = screen.app.conversations.get_mut(GROUP).unwrap();
++        let new = vec![left(NOON + 100, "Fay")];
++        crate::group_activity::merge(&mut conversation.group_activity, new, false);
++        let line = screen.find("Fay left");
++        assert!(line.rect.bottom() <= screen.size.y, "{line:?}");
++    }
++
++    /// A long line wraps inside the view and stays centred, in both themes,
++    /// and with the interface laid out right to left.
++    #[test]
++    fn a_long_line_wraps_in_the_middle_of_the_view() {
++        let name = "The long name of a group that says a good deal about itself 🦀";
++        for palette in [Palette::dark(), Palette::light()] {
++            for locale in [Locale::English, Locale::Arabic] {
++                let mut screen = Screen::new(
++                    vec![message("first", NOON)],
++                    vec![renamed(NOON + 1, name), left(NOON + 2, "Bob")],
++                );
++                screen.app.palette = palette;
++                screen.app.locale = locale;
++                crate::ui::mirror::set_rtl(&screen.ctx, locale.rtl());
++                screen.size = vec2(320.0, 600.0);
++                let drawn = screen.draw();
++                let long = drawn
++                    .iter()
++                    .find(|drawn| drawn.text.contains("The long name"))
++                    .expect("the line is drawn");
++                assert!(long.rows > 1, "it wraps");
++                let short = drawn
++                    .iter()
++                    .find(|drawn| drawn.text.contains("Bob"))
++                    .expect("so is the short one");
++                assert_eq!(short.rows, 1);
++                for line in [long, short] {
++                    assert!(line.rect.left() > 0.0 && line.rect.right() < 320.0);
++                    assert!(
++                        (line.rect.center().x - 160.0).abs() <= 2.0,
++                        "{line:?} is centred"
++                    );
++                }
++            }
++        }
++    }
++
++    /// Screen privacy covers a line with the other names, until the pointer
++    /// is on it.
++    #[test]
++    fn screen_privacy_covers_the_names_in_a_line() {
++        let mut screen = Screen::new(vec![message("first", NOON)], vec![left(NOON + 1, "Bob")]);
++        assert!(!screen.find("Bob left").covered);
++        screen.app.settings.screen_privacy.enabled = true;
++        screen.app.settings.screen_privacy.blur_names = false;
++        assert!(!screen.find("Bob left").covered, "names may show");
++        screen.app.settings.screen_privacy.blur_names = true;
++        let line = screen.find("Bob left");
++        assert!(line.covered);
++        screen.pointer = Some(line.rect.center());
++        assert!(!screen.find("Bob left").covered, "under the pointer");
++    }
++
++    /// A line between two messages of one person ends the first run: the
++    /// second starts with their name, as after a timer notice.
++    #[test]
++    fn a_line_ends_a_run_of_bubbles() {
++        let messages = || vec![message("first", NOON), message("second", NOON + 2)];
++        for palette in [Palette::dark(), Palette::messages()] {
++            let names = |lines: Vec<Line>| {
++                let mut screen = Screen::new(messages(), lines);
++                screen.app.palette = palette;
++                screen.order(&["Ada"]).len()
++            };
++            assert_eq!(names(Vec::new()), 1);
++            assert_eq!(names(vec![left(NOON + 1, "Bob")]), 2);
++        }
++        let conversation = Conversation {
++            messages: messages(),
++            group_activity: vec![left(NOON + 1, "Bob")],
++            complete: true,
++            ..Default::default()
++        };
++        let mut lines = Lines::of(&conversation, true);
++        assert!(lines.above(NOON).is_empty());
++        let run = lines.run(&conversation.messages, 0);
++        assert!(last_of_run(run, 0));
++        assert_eq!(lines.above(NOON + 2).len(), 1);
++        assert_eq!(lines.run(&conversation.messages, 1).len(), 2);
++    }
++
++    /// A screen reader hears the lines with the message under them, without
++    /// the marks that set names apart or the tilde of a profile name.
++    #[test]
++    fn a_screen_reader_hears_the_lines() {
++        fn names(_: &str, _: Option<&str>) -> String {
++            "~Bob".to_owned()
++        }
++        super::super::tests::with_still_view(|view| {
++            let view = View {
++                names_or: &names,
++                ..*view
++            };
++            let lines = [left(NOON, "Bob"), renamed(NOON + 1, "Family")];
++            assert_eq!(
++                spoken(&view, &lines),
++                ["Bob left", "Bob changed the group name to “Family”"]
++            );
++            assert_eq!(count(&lines), 2);
++        });
++    }
++}
+diff --git a/src/ui/settings.rs b/src/ui/settings.rs
+index 2114e1b..30165ec 100644
+--- a/src/ui/settings.rs
++++ b/src/ui/settings.rs
+@@ -542,6 +542,14 @@ fn sections(app: &App) -> Vec<Section> {
+         ),
+         |settings| &mut settings.cover_deleted,
+     );
++    chats.toggle(
++        translated(locale, "Group activity"),
++        translated(
++            locale,
++            "Lines in a group's chat for who joined, left, was added or removed, and for changes to its name, photo, description and settings.",
++        ),
++        |settings| &mut settings.group_activity,
++    );
+     chats.toggle(
+         translated(locale, "Enter sends"),
+         keyed(translated(locale, "When off, Ctrl+Enter sends.")),
