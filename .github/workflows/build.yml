@@ -399,12 +399,13 @@ jobs:
       - name: Packages
         run: |
           # Anything that looks for newer releases looks here, not upstream.
-          sed -i "s#^  repository: crmne/zapfast\$#  repository: $GITHUB_REPOSITORY#" native-packages.yaml
+          sed -i -e "s#^  repository: crmne/zapfast\$#  repository: $GITHUB_REPOSITORY#" \
+            -e "s#gh-releases-zsync|crmne|zapfast|#gh-releases-zsync|${GITHUB_REPOSITORY/\//|}|#" native-packages.yaml
           native-packages build --version "${TAG#v}" --target linux-amd64 --target linux-arm64 \
             --defer-recipes --output "$RUNNER_TEMP/linux-packages"
           mkdir -p out
           find "$RUNNER_TEMP/linux-packages/packages" -type f \
-            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) -exec cp {} out/ \;
+            \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.AppImage.zsync' \) -exec cp {} out/ \;
           ls -l out
       - uses: actions/upload-artifact@v7
         with:
